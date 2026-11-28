@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 """
 radio-shim.py — Tiered opt-in radio shim for ESP32 firmware binaries.
 
@@ -77,7 +79,17 @@ def xtensa_instr_len(b0: int) -> int:
     return 2  # conservative default for 0xC0-0xDF
 
 
-def is_valid_esp32_code_addr(addr: int) -> bool:
+def is_valid_esp32_code_addr(addr: int, segmap: SegmentMap | None = None) -> bool:
+    """Check if an address is in valid ESP32 executable code space.
+
+    Uses the segment table when available; falls back to hardcoded ranges.
+    """
+    if segmap is not None:
+        for file_start, file_end, vma_start in segmap.segments:
+            seg_len = file_end - file_start
+            if vma_start <= addr < vma_start + seg_len:
+                return True
+    # Fallback to hardcoded ranges
     return ESP32_IRAM_LO <= addr < ESP32_IRAM_HI or ESP32_IROM_LO <= addr < ESP32_IROM_HI
 
 
@@ -178,7 +190,7 @@ def linear_disassemble(data: bytes, segmap: SegmentMap,
     count = 0
 
     while count < max_instructions:
-        if not is_valid_esp32_code_addr(pc):
+        if not is_valid_esp32_code_addr(pc, segmap):
             break
         file_off = segmap.vma_to_file_off(pc)
         if file_off is None:
@@ -211,13 +223,13 @@ def decode_call8(data: bytes, off: int, segmap: SegmentMap) -> dict | None:
     if (b0 & 0xF0) != 0x10:
         return None
     pc_vma = segmap.file_off_to_vma(off)
-    if pc_vma is None or not is_valid_esp32_code_addr(pc_vma):
+    if pc_vma is None or not is_valid_esp32_code_addr(pc_vma, segmap):
         return None  # instruction not in valid code space
     imm = ((b0 & 0x0F) << 20) | (b1 << 12) | (b2 << 4)
     if imm & 0x800000:
         imm -= 0x1000000
     target_vma = pc_vma + 3 + imm
-    if not is_valid_esp32_code_addr(target_vma):
+    if not is_valid_esp32_code_addr(target_vma, segmap):
         return None
     return {
         "file_off": off,
@@ -452,14 +464,14 @@ def main() -> None:
         for fs, fe, vs in segmap.segments:
             seg_len = fe - fs
             end_vma = vs + seg_len
-            if is_valid_esp32_code_addr(vs):
+            if is_valid_esp32_code_addr(vs, segmap):
                 function_entries.add(vs)
                 print(f"    Adding segment start VMA 0x{vs:08x} as entry point")
 
     valid_boundaries: set[int] = set()
 
     for entry in function_entries:
-        if not is_valid_esp32_code_addr(entry):
+        if not is_valid_esp32_code_addr(entry, segmap):
             continue
         print(f"  Linear disassembly from function entry 0x{entry:08x}...")
         bounds = linear_disassemble(data, segmap, entry)

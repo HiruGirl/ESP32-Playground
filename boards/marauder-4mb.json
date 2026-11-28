@@ -1,0 +1,13 @@
+{
+  "name": "marauder-4mb",
+  "description": "Mauder ESP32 4MB flash board",
+  "chip": "esp32",
+  "sd": {
+    "bus": 1,
+    "csPin": 5,
+    "model": "spi-sd"
+  },
+  "efuse": {
+    "image": "work/efuse-zeros.bin"
+  }
+}

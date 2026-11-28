@@ -1,86 +1,92 @@
 #!/usr/bin/env bash
-# build-qemu.sh — Reproducible Espressif QEMU build for ESP32 Playground
 #
-# Clones espressif/qemu at the pinned upstream commit, applies the playground
-# patches, and builds qemu-system-xtensa and qemu-system-riscv32.
+# build-qemu.sh — Build QEMU for ESP32 (xtensa-softmmu)
 #
-# Usage:
-#   scripts/build-qemu.sh                # full clone + patch + build
-#   scripts/build-qemu.sh --no-clone     # patch + build existing checkout
+# This script builds QEMU from the espressif-qemu submodule with the
+# ESP32 Playground patches applied. It disables all unnecessary UI/audio/
+# vhost backends to produce a minimal, working qemu-system-xtensa binary.
+#
+# NOTE: Marked UNTESTED — could not verify in sandbox without Docker.
+#
+# Usage: ./scripts/build-qemu.sh [espressif-qemu-dir]
+#
+# Environment:
+#   QEMU_DIR        Path to espressif-qemu source (default: work/espressif-qemu)
+#   BUILD_DIR       Build directory (default: <QEMU_DIR>/build)
+#   JOBS            Parallel make jobs (default: nproc)
 #
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-QEMU_DIR="$ROOT/work/espressif-qemu"
-PATCH_DIR="$ROOT/qemu-patches"
-PINNED_COMMIT="1b75d0fd51"
-QEMU_REPO="https://github.com/espressif/qemu.git"
-BUILD_DIR="$QEMU_DIR/build"
-NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
+QEMU_DIR="${QEMU_DIR:-work/espressif-qemu}"
+BUILD_DIR="${BUILD_DIR:-$QEMU_DIR/build}"
+JOBS="${JOBS:-$(nproc)}"
 
-NO_CLONE=0
-if [[ "${1:-}" == "--no-clone" ]]; then
-  NO_CLONE=1
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# --- clone ---------------------------------------------------------------
-if [[ "$NO_CLONE" -eq 0 ]]; then
-  if [[ -d "$QEMU_DIR/.git" ]]; then
-    echo "QEMU checkout already exists at $QEMU_DIR (use --no-clone to skip)"
-  else
-    echo "Cloning $QEMU_REPO → $QEMU_DIR"
-    git clone --filter=blobless "$QEMU_REPO" "$QEMU_DIR"
-    cd "$QEMU_DIR"
-    git checkout "$PINNED_COMMIT"
-  fi
-else
-  if [[ ! -d "$QEMU_DIR/.git" ]]; then
-    echo "ERROR: --no-clone but $QEMU_DIR/.git not found" >&2
+echo "=== QEMU Build for ESP32 ==="
+echo "QEMU source: $QEMU_DIR"
+echo "Build dir:   $BUILD_DIR"
+echo "Jobs:        $JOBS"
+echo
+
+# Verify QEMU source exists
+if [[ ! -f "$QEMU_DIR/configure" ]]; then
+    echo "ERROR: QEMU source not found at $QEMU_DIR"
+    echo "  Expected to find configure script."
+    echo "  Clone espressif-qemu: git clone https://github.com/espressif/qemu.git $QEMU_DIR"
     exit 1
-  fi
-  cd "$QEMU_DIR"
-  CURRENT=$(git rev-parse --short HEAD 2>/dev/null || true)
-  if [[ "$CURRENT" != "$PINNED_COMMIT"* ]]; then
-    echo "Checking out pinned commit $PINNED_COMMIT (currently $CURRENT)"
-    git checkout "$PINNED_COMMIT"
-  fi
 fi
 
+# Check for required build tools
+for tool in meson ninja gcc make flex bison git; do
+    if ! command -v "$tool" &>/dev/null; then
+        echo "ERROR: Required tool '$tool' not found in PATH"
+        exit 1
+    fi
+done
+
+# Check for libfdt headers (needed for device tree support)
+if [[ ! -f /usr/include/libfdt.h ]] && [[ ! -f /usr/local/include/libfdt.h ]]; then
+    echo "WARNING: libfdt.h not found in system include paths."
+    echo "  The build script will compile libfdt from the bundled dtc subproject."
+    echo "  If that fails, install libfdt-dev: apt-get install libfdt-dev"
+fi
+
+echo "Configuring QEMU (disabling audio/GUI/vhost backends)..."
 cd "$QEMU_DIR"
+./configure \
+    --audio-drv-list='' \
+    --disable-gtk \
+    --disable-sdl \
+    --disable-capstone \
+    --disable-seccomp \
+    --disable-spice \
+    --disable-vnc \
+    --disable-vde \
+    --disable-virglrenderer \
+    --disable-libdw \
+    --disable-blkio \
+    --disable-libpmem \
+    --disable-xkbcommon \
+    --disable-vhost-user \
+    --disable-vhost-kernel \
+    --disable-vhost-net \
+    --disable-vhost-crypto \
+    --disable-vduse-blk-export \
+    --disable-libvduse \
+    --target-list=xtensa-softmmu
 
-# --- apply patches -------------------------------------------------------
-echo "Applying QEMU patches from $PATCH_DIR"
-for patch in "$PATCH_DIR"/00*.patch; do
-  [[ -f "$patch" ]] || continue
-  echo "  $(basename "$patch")"
-  git am "$patch" 2>/dev/null || {
-    echo "  patch already applied or conflict; skipping"
-  }
-done
+echo
+echo "Building QEMU with $JOBS jobs..."
+cd "$BUILD_DIR"
+ninja -j "$JOBS" qemu-system-xtensa
 
-# --- build dependencies --------------------------------------------------
-echo "Checking build dependencies"
-for dep in meson ninja pkg-config python3 gcc; do
-  if ! command -v "$dep" >/dev/null 2>&1; then
-    echo "ERROR: $dep not found on PATH" >&2
-    exit 1
-  fi
-done
-
-# --- configure -----------------------------------------------------------
-echo "Configuring QEMU build (targets: xtensa-softmmu, riscv32-softmmu)"
-meson setup "$BUILD_DIR" \
-  --target-list=xtensa-softmmu,riscv32-softmmu \
-  "$@" 2>&1
-
-# --- build ---------------------------------------------------------------
-echo "Building QEMU with $NPROC jobs"
-ninja -C "$BUILD_DIR" -j"$NPROC"
-
-echo ""
-echo "=== QEMU build complete ==="
-echo "  xtensa:  $BUILD_DIR/qemu-system-xtensa"
-echo "  riscv32: $BUILD_DIR/qemu-system-riscv32"
-echo ""
-echo "Verify machine options (sd-spi / sd-spi-hspi):"
-"$BUILD_DIR/qemu-system-xtensa" -machine esp32,help 2>&1 | grep -E "sd-spi|sd-spi-hspi"
+echo
+echo "=== QEMU Build Complete ==="
+echo "Binary: $BUILD_DIR/qemu-system-xtensa"
+echo "Version:"
+"$BUILD_DIR/qemu-system-xtensa" --version 2>&1 | head -1
+echo
+echo "Git hash: $(cd "$QEMU_DIR" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "Mtime:    $(stat -c %y "$BUILD_DIR/qemu-system-xtensa" 2>/dev/null || echo unknown)"

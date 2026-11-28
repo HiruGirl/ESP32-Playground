@@ -94,6 +94,7 @@ cmd_run() {
     -serial "file:$uart_log"
     -drive "file=$run_bin,if=mtd,format=raw"
     -icount "$icount"
+    -net none
   )
 
   # eFuse drive (always attached — auto-generate all-zeros image if missing)

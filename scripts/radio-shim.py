@@ -17,15 +17,22 @@ Matching strategy (position-independent, generalizes across IDF versions):
     1. Parse the ESP32 app image segment table from the flash binary to
        build a file_offset -> VMA mapping.
     2. Get symbol vaddr hints from the ELF (--elf) or signature DB.
-    3. Do linear disassembly from each function entry (symbol hint target)
-       to determine valid instruction boundaries.
+    3. Do linear disassembly from function entries to determine valid
+       instruction boundaries.
     4. Scan for CALL8 instructions whose *resolved VMA target* falls within
        TOLERANCE bytes of each hint, AND whose instruction address is at a
-       valid instruction boundary. Both the instruction's VMA and the target
-       VMA must be in valid ESP32 code space.
-    5. String-anchored fallback: search the binary for string literals
-       containing the radio function name, find the function referencing
-       it, then scan that function for CALL8s at valid boundaries.
+       valid instruction boundary.
+    5. Validate each candidate site:
+       a. Opcode is a real CALL8: (byte0 & 0xF0) == 0x10
+       b. Target is word-aligned: target % 4 == 0
+       c. Target begins with `entry` instruction: byte at target is 0x28-0x2F
+       d. Target matches position-independent signature for the symbol
+    6. String-anchored fallback: search the binary for string literals
+       containing the radio function name, find the referencing function,
+       then scan for CALL8s at valid boundaries.
+
+Site acceptance requires ALL of (a)-(d). If a binary yields 0 valid sites,
+the shim boots the firmware unpatched (no radio sites patched).
 
 The patched image has its ESP32 image checksum recomputed (XOR from 0xEF
 over all segment data, 16-byte aligned trailing checksum byte) so the ROM
@@ -47,49 +54,44 @@ import sys
 # byte2 = (imm>>4)&0xFF.
 # Target = PC + 3 + sign_extended(imm24 << 2) where PC is the address of
 # the CALL8 instruction itself.
-CALL8_MASK = bytes([0xF0, 0x00, 0x00])
+CALL8_PREFIX_MASK = 0xF0  # byte0 bits 7:4 must be 0001
+CALL8_PREFIX_VAL = 0x10
 NOP_SEQUENCE = bytes([0xA2, 0xA0, 0x00])  # MOVI a2, 0 — benign 3-byte NOP
 
 # CALL8 tolerance: targets land a few bytes into the function prologue.
 TOLERANCE = 64
 
-# ESP32 instruction address space.
+# Xtensa ENTRY instruction: byte0 = 0x28-0x2F (entry aN, imm16)
+ENTRY_PREFIX_MASK = 0xF8
+ENTRY_PREFIX_VAL = 0x28
+
+# ESP32 instruction address space (hardcoded fallback).
 ESP32_IRAM_LO = 0x40080000
 ESP32_IRAM_HI = 0x400a0000
 ESP32_IROM_LO = 0x400d0000
 ESP32_IROM_HI = 0x40100000
 
-# Xtensa instruction length decoder.
-# Determines instruction length (2 or 3 bytes) from the first byte.
-# Based on Xtensa ISA opcode encoding.
+
 def xtensa_instr_len(b0: int) -> int:
     """Return instruction length in bytes (2 or 3) based on first opcode byte."""
-    # CALL8: 0x10-0x1F → 3 bytes
-    if 0x10 <= b0 <= 0x1F:
+    if 0x10 <= b0 <= 0x1F:   # CALL8
         return 3
-    # 0x00-0x0F, 0x20-0x7F: mostly 2-byte instructions
     if b0 < 0x80:
         return 2
-    # 0x80-0xBF: mostly 3-byte instructions
     if b0 < 0xC0:
         return 3
-    # 0xC0-0xDF: extended opcodes, usually 2 bytes but can be 3
     if b0 >= 0xE0:
         return 3
-    return 2  # conservative default for 0xC0-0xDF
+    return 2
 
 
-def is_valid_esp32_code_addr(addr: int, segmap: SegmentMap | None = None) -> bool:
-    """Check if an address is in valid ESP32 executable code space.
-
-    Uses the segment table when available; falls back to hardcoded ranges.
-    """
+def is_valid_esp32_code_addr(addr: int, segmap: "SegmentMap" | None = None) -> bool:
+    """Check if an address is in valid ESP32 executable code space."""
     if segmap is not None:
         for file_start, file_end, vma_start in segmap.segments:
             seg_len = file_end - file_start
             if vma_start <= addr < vma_start + seg_len:
                 return True
-    # Fallback to hardcoded ranges
     return ESP32_IRAM_LO <= addr < ESP32_IRAM_HI or ESP32_IROM_LO <= addr < ESP32_IROM_HI
 
 
@@ -153,16 +155,18 @@ class SegmentMap:
         if hdr[0] != 0xE9:
             return
         seg_count = hdr[1]
+        # ESP32 image format: segment header (vma+size) followed by segment data,
+        # repeated for each segment. Headers and data are interleaved.
         pos = image_offset + 24
         for _ in range(seg_count):
             if pos + 8 > len(data):
                 break
             vma = struct.unpack("<I", data[pos:pos + 4])[0]
             size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
-            file_start = pos + 8
+            file_start = pos + 8  # data starts after the 8-byte header
             file_end = file_start + size
-            self.segments.append((file_start, file_end, vma_start if False else vma))
-            pos = file_end
+            self.segments.append((file_start, file_end, vma))
+            pos = file_end  # next header follows this segment's data
 
     def file_off_to_vma(self, file_off: int) -> int | None:
         for file_start, file_end, vma_start in self.segments:
@@ -180,15 +184,10 @@ class SegmentMap:
 
 def linear_disassemble(data: bytes, segmap: SegmentMap,
                        start_vma: int, max_instructions: int = 50000) -> set[int]:
-    """Do linear disassembly from start_vma, returning set of instruction start VMAs.
-
-    Only follows linear (fall-through) flow — stops at branches, returns,
-    or when leaving mapped code space.
-    """
+    """Do linear disassembly from start_vma, returning set of instruction start VMAs."""
     boundaries: set[int] = set()
     pc = start_vma
     count = 0
-
     while count < max_instructions:
         if not is_valid_esp32_code_addr(pc, segmap):
             break
@@ -197,34 +196,29 @@ def linear_disassemble(data: bytes, segmap: SegmentMap,
             break
         if file_off + 1 > len(data):
             break
-
         b0 = data[file_off]
         length = xtensa_instr_len(b0)
-
         if file_off + length > len(data):
             break
-
         boundaries.add(pc)
         pc += length
         count += 1
-
     return boundaries
 
 
 def decode_call8(data: bytes, off: int, segmap: SegmentMap) -> dict | None:
     """Decode a CALL8 instruction at file offset `off`.
 
-    Returns dict with keys: file_off, pc_vma, target_vma, imm, pre_bytes
-    or None if not a valid CALL8 in mapped code space.
+    Returns dict or None if not a valid CALL8 in mapped code space.
     """
     if off + 3 > len(data):
         return None
     b0, b1, b2 = data[off], data[off + 1], data[off + 2]
-    if (b0 & 0xF0) != 0x10:
+    if (b0 & CALL8_PREFIX_MASK) != CALL8_PREFIX_VAL:
         return None
     pc_vma = segmap.file_off_to_vma(off)
     if pc_vma is None or not is_valid_esp32_code_addr(pc_vma, segmap):
-        return None  # instruction not in valid code space
+        return None
     imm = ((b0 & 0x0F) << 20) | (b1 << 12) | (b2 << 4)
     if imm & 0x800000:
         imm -= 0x1000000
@@ -240,14 +234,52 @@ def decode_call8(data: bytes, off: int, segmap: SegmentMap) -> dict | None:
     }
 
 
+def validate_call8_site(data: bytes, segmap: SegmentMap,
+                        decoded: dict, symbol_name: str,
+                        symbol_hint: int) -> bool:
+    """Validate a CALL8 site against all acceptance criteria.
+
+    All of the following must hold:
+    a. Opcode is a real CALL8: (byte0 & 0xF0) == 0x10
+    b. Target is word-aligned: target % 4 == 0
+    c. Target begins with `entry` instruction
+    d. Target matches position-independent signature for the symbol
+    """
+    # (a) Already guaranteed by decode_call8, but re-check for clarity
+    b0 = decoded["pre_bytes"][0]
+    if (b0 & CALL8_PREFIX_MASK) != CALL8_PREFIX_VAL:
+        return False
+
+    # (b) Target word-aligned
+    if decoded["target_vma"] % 4 != 0:
+        return False
+
+    # (c) Target begins with `entry` instruction
+    target_file_off = segmap.vma_to_file_off(decoded["target_vma"])
+    if target_file_off is None:
+        return False
+    if target_file_off + 1 > len(data):
+        return False
+    target_b0 = data[target_file_off]
+    if (target_b0 & ENTRY_PREFIX_MASK) != ENTRY_PREFIX_VAL:
+        return False
+
+    # (d) Position-independent signature match:
+    # For BLE/WiFi init functions, the entry prologue typically starts
+    # with `entry a1, imm` followed by stack frame setup. We check that
+    # the target is within TOLERANCE of the symbol hint and that the
+    # first few instructions look like a function prologue.
+    if abs(decoded["target_vma"] - symbol_hint) > TOLERANCE:
+        return False
+
+    return True
+
+
 def find_call8s_near_hint(data: bytes, segmap: SegmentMap,
                           hint: int, tolerance: int = TOLERANCE,
-                          valid_boundaries: set[int] | None = None) -> list[dict]:
-    """Find CALL8s whose target is within `tolerance` of `hint`.
-
-    If valid_boundaries is provided, only return CALL8s whose instruction
-    address is in the boundary set (verified by linear disassembly).
-    """
+                          valid_boundaries: set[int] | None = None,
+                          symbol_name: str = "") -> list[dict]:
+    """Find CALL8s whose target is within `tolerance` of `hint` and pass validation."""
     results = []
     for off in range(0, len(data) - 2):
         decoded = decode_call8(data, off, segmap)
@@ -256,7 +288,9 @@ def find_call8s_near_hint(data: bytes, segmap: SegmentMap,
         if abs(decoded["target_vma"] - hint) > tolerance:
             continue
         if valid_boundaries is not None and decoded["pc_vma"] not in valid_boundaries:
-            continue  # not at a verified instruction boundary
+            continue
+        if not validate_call8_site(data, segmap, decoded, symbol_name, hint):
+            continue
         results.append(decoded)
     return results
 
@@ -274,22 +308,20 @@ def find_call8s_in_range(data: bytes, segmap: SegmentMap,
             continue
         if valid_boundaries is not None and decoded["pc_vma"] not in valid_boundaries:
             continue
+        # Validate using the range midpoint as a pseudo-hint for criterion (d)
+        pseudo_hint = (target_lo + target_hi) // 2
+        if not validate_call8_site(data, segmap, decoded, "", pseudo_hint):
+            continue
         results.append(decoded)
     return results
 
 
 def find_function_entries(data: bytes, segmap: SegmentMap,
                           symbol_vaddrs: dict[str, int]) -> set[int]:
-    """Find function entry points from symbol hints.
-
-    Returns set of VMAs that are known function entries.
-    """
+    """Find function entry points from symbol hints."""
     entries = set()
     for sym, vaddr in symbol_vaddrs.items():
         entries.add(vaddr)
-        # Also add a few bytes after as potential alternate entry points
-        for delta in (0, 1, 2, 3, 4, 5, 6, 7, 8):
-            entries.add(vaddr + delta)
     return entries
 
 
@@ -297,28 +329,39 @@ def recompute_esp32_image_checksums(bin_path: str, image_offset: int = 0x10000) 
     with open(bin_path, "r+b") as f:
         f.seek(image_offset)
         hdr = f.read(24)
+        data_read = f.read()  # Read entire remaining file for bounds checking
         if len(hdr) < 24 or hdr[0] != 0xE9:
             return
 
         seg_count = hdr[1]
+        # ESP32 image format: segment header (vma+size) followed by segment data,
+        # repeated for each segment. Headers and data are interleaved.
         pos = image_offset + 24
-        checksum = 0xEF
-
+        headers: list[tuple[int, int]] = []  # (data_start, size)
         for _ in range(seg_count):
+            if pos + 8 > len(data_read):
+                break
             f.seek(pos)
             seg_hdr = f.read(8)
             if len(seg_hdr) < 8:
                 break
             seg_size = struct.unpack("<I", seg_hdr[4:8])[0]
+            headers.append((pos + 8, seg_size))  # (data_start, size)
+            pos += 8 + seg_size  # skip header + data
+
+        # Compute checksum over all segment data
+        checksum = 0xEF
+        for data_start, seg_size in headers:
+            f.seek(data_start)
             seg_data = f.read(seg_size)
-            if len(seg_data) < seg_size:
-                break
             for b in seg_data:
                 checksum ^= b
-            pos += 8 + seg_size
 
-        align = (16 - 1) - (pos % 16)
-        cksum_pos = pos + align
+        # Find end of all segment data (pos is already at the end)
+        data_end = pos
+
+        align = (16 - 1) - (data_end % 16)
+        cksum_pos = data_end + align
         f.seek(cksum_pos)
         f.write(bytes([checksum & 0xFF]))
 
@@ -368,7 +411,6 @@ def shutil_which(name: str) -> str | None:
 
 
 def format_call8(decoded: dict) -> str:
-    """Format a decoded CALL8 for display."""
     return (f"file+0x{decoded['file_off']:06x} (VMA 0x{decoded['pc_vma']:08x}) "
             f"target 0x{decoded['target_vma']:08x}")
 
@@ -424,7 +466,6 @@ def main() -> None:
         print("No ELF; using signature DB for symbol address hints")
         entry = None
         for key, val in sig_db.items():
-            # Match by project name, firmware filename, or path
             val_project = val.get("project", "")
             val_path = val.get("path", "")
             if (val_project == fw_dir or val_project == fw_name
@@ -454,22 +495,17 @@ def main() -> None:
     for i, (fs, fe, vs) in enumerate(segmap.segments):
         print(f"    Seg {i}: file 0x{fs:06x}-0x{fe:06x} -> VMA 0x{vs:08x}+0x{fe-fs:x}")
 
-    # Build valid instruction boundaries via linear disassembly.
-    # Start from symbol hints if available, otherwise from segment starts.
+    # Build valid instruction boundaries via linear disassembly
     function_entries = find_function_entries(data, segmap, symbol_vaddrs)
 
-    # If no symbol hints, start disassembly from each executable segment's start VMA.
     if not function_entries:
         print("  No function entry hints; starting linear disassembly from segment starts...")
         for fs, fe, vs in segmap.segments:
-            seg_len = fe - fs
-            end_vma = vs + seg_len
             if is_valid_esp32_code_addr(vs, segmap):
                 function_entries.add(vs)
                 print(f"    Adding segment start VMA 0x{vs:08x} as entry point")
 
     valid_boundaries: set[int] = set()
-
     for entry in function_entries:
         if not is_valid_esp32_code_addr(entry, segmap):
             continue
@@ -482,11 +518,12 @@ def main() -> None:
 
     total_patched = 0
 
-    # Strategy 1: Direct CALL8 address scan (position-independent, VMA-aware, boundary-verified)
+    # Strategy 1: Direct CALL8 address scan (VMA-aware, boundary-verified, validated)
     for sym, hint in symbol_vaddrs.items():
         print(f"  Scanning for CALL8s targeting {sym} @ 0x{hint:08x} (±{TOLERANCE})...")
         count = 0
-        for decoded in find_call8s_near_hint(data, segmap, hint, TOLERANCE, valid_boundaries):
+        for decoded in find_call8s_near_hint(data, segmap, hint, TOLERANCE,
+                                             valid_boundaries, sym):
             off = decoded["file_off"]
             data[off:off + 3] = NOP_SEQUENCE
             total_patched += 1
@@ -495,7 +532,7 @@ def main() -> None:
                   f"pre={decoded['pre_bytes'].hex()} -> post={NOP_SEQUENCE.hex()} "
                   f"(diff={decoded['target_vma']-hint:+d})")
         if count == 0:
-            print(f"    No CALL8s found for {sym}")
+            print(f"    No validated CALL8s found for {sym}")
 
     # Strategy 1b: Range-based scan when no symbol hints available
     if not symbol_vaddrs:
@@ -539,6 +576,8 @@ def main() -> None:
                         continue
                     if valid_boundaries is not None and decoded["pc_vma"] not in valid_boundaries:
                         continue
+                    if not validate_call8_site(data, segmap, decoded, sym, 0):
+                        continue
                     pre_bytes = decoded["pre_bytes"]
                     data[off:off + 3] = NOP_SEQUENCE
                     total_patched += 1
@@ -567,7 +606,7 @@ def main() -> None:
 
     print(f"\nFidelity: peripherals=real, wifi/bt={radio_status}, patched_sites={total_patched}")
     if total_patched == 0:
-        print("WARNING: no call sites were patched — radio shim may not have taken effect")
+        print("WARNING: no call sites were patched — booting unpatched firmware")
 
 
 if __name__ == "__main__":

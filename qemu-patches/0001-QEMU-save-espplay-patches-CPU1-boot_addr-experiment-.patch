@@ -1,0 +1,3995 @@
+From 1b75d0fd5100b369fba02fad165ce73ce033948a Mon Sep 17 00:00:00 2001
+From: Arena Agent <arena-agent@e2b.local>
+Date: Wed, 25 Nov 2026 17:23:10 +0000
+Subject: [PATCH 1/4] QEMU: save espplay patches + CPU1 boot_addr experiment
+ (to be reverted)
+
+---
+ accel/tcg/cpu-exec.c             |   4 +
+ gdbstub/gdbstub.c                |  13 +-
+ hw/char/esp32_uart.c             |  37 +-
+ hw/gpio/esp32_gpio.c             |  67 ++-
+ hw/i2c/esp32_i2c.c               |  80 ++-
+ hw/misc/esp32_dport.c            |  26 +
+ hw/misc/esp32_ledc.c             |  17 +-
+ hw/misc/espplay_ble.c            | 126 +++++
+ hw/misc/espplay_bridge.c         | 417 +++++++++++++++
+ hw/misc/espplay_core.c           | 854 +++++++++++++++++++++++++++++++
+ hw/misc/espplay_hooks.c          | 460 +++++++++++++++++
+ hw/misc/espplay_internal.h       |  76 +++
+ hw/misc/espplay_wifi.c           | 598 ++++++++++++++++++++++
+ hw/misc/meson.build              |   8 +
+ hw/riscv/esp32c3.c               |  36 +-
+ hw/sd/sd.c                       |   7 +-
+ hw/sd/ssi-sd.c                   |  11 +-
+ hw/ssi/esp32_spi.c               | 125 ++++-
+ hw/timer/esp32_timg.c            |   2 +-
+ hw/xtensa/Kconfig                |   1 +
+ hw/xtensa/esp32.c                |  98 +++-
+ hw/xtensa/esp32s3.c              |   2 +
+ include/exec/gdbstub.h           |   1 +
+ include/hw/gpio/esp32_gpio.h     |   6 +-
+ include/hw/i2c/esp32_i2c.h       |   1 +
+ include/hw/misc/esp32_dport.h    |   2 +
+ include/hw/misc/espplay_bridge.h | 155 ++++++
+ include/hw/ssi/esp32_spi.h       |   3 +
+ subprojects/.wraplock            |   0
+ subprojects/slirp.wrap           |   4 +-
+ system/cpus.c                    |   5 +-
+ 31 files changed, 3187 insertions(+), 55 deletions(-)
+ create mode 100644 hw/misc/espplay_ble.c
+ create mode 100644 hw/misc/espplay_bridge.c
+ create mode 100644 hw/misc/espplay_core.c
+ create mode 100644 hw/misc/espplay_hooks.c
+ create mode 100644 hw/misc/espplay_internal.h
+ create mode 100644 hw/misc/espplay_wifi.c
+ create mode 100644 include/hw/misc/espplay_bridge.h
+ create mode 100644 subprojects/.wraplock
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 8163295f34..78bc614635 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -697,6 +697,10 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
+     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+     CPUWatchpoint *wp;
+ 
++    /* ESP32 Playground: firmware hook breakpoints (longjmps when handled) */
++    extern bool espplay_debug_check(CPUState * cpu);
++    espplay_debug_check(cpu);
++
+     if (!cpu->watchpoint_hit) {
+         QTAILQ_FOREACH(wp, &cpu->watchpoints, entry) {
+             wp->flags &= ~BP_WATCHPOINT_HIT;
+diff --git a/gdbstub/gdbstub.c b/gdbstub/gdbstub.c
+index b1def7e71d..d4cfe00eca 100644
+--- a/gdbstub/gdbstub.c
++++ b/gdbstub/gdbstub.c
+@@ -206,6 +206,10 @@ static uint32_t gdb_get_cpu_pid(CPUState *cpu)
+ #else
+     if (cpu->cluster_index == UNASSIGNED_CLUSTER_INDEX) {
+         /* Return the default process' PID */
++        if (gdbserver_state.process_num == 0) {
++            /* No gdbstub process registered (debugger never attached). */
++            return 0;
++        }
+         int index = gdbserver_state.process_num - 1;
+         return gdbserver_state.processes[index].pid;
+     }
+@@ -236,6 +240,13 @@ static GDBProcess *gdb_get_cpu_process(CPUState *cpu)
+     return gdb_get_process(gdb_get_cpu_pid(cpu));
+ }
+ 
++/* ESP32 Playground: true only when a gdbstub session may consume stops. */
++bool gdbstub_cpu_attached(CPUState *cpu)
++{
++    GDBProcess *p = gdb_get_cpu_process(cpu);
++    return p && p->attached;
++}
++
+ static CPUState *find_cpu(uint32_t thread_id)
+ {
+     CPUState *cpu;
+@@ -2287,7 +2298,7 @@ void gdb_set_stop_cpu(CPUState *cpu)
+ {
+     GDBProcess *p = gdb_get_cpu_process(cpu);
+ 
+-    if (!p->attached) {
++    if (!p || !p->attached) {
+         /*
+          * Having a stop CPU corresponding to a process that is not attached
+          * confuses GDB. So we ignore the request.
+diff --git a/hw/char/esp32_uart.c b/hw/char/esp32_uart.c
+index 103cd025af..9b76ca57af 100644
+--- a/hw/char/esp32_uart.c
++++ b/hw/char/esp32_uart.c
+@@ -23,6 +23,23 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/qdev-properties-system.h"
+ #include "hw/char/esp32_uart.h"
++#include "hw/misc/espplay_bridge.h"
++
++/* ESP32 Playground: UART instance registry for bridge forwarding */
++static ESP32UARTState *espplay_uarts[4];
++static int espplay_uart_count;
++
++static int espplay_uart_index(ESP32UARTState *s)
++{
++    for (int i = 0; i < 4; i++) {
++        if (espplay_uarts[i] == s) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++void esp32_uart_rx_feed(int uart, const uint8_t *data, int len);
+ #include "trace.h"
+ 
+ 
+@@ -247,7 +264,11 @@ static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque)
+ 
+     /* drain the fifo instantly, if the char device backend is not connected */
+     if (!qemu_chr_fe_backend_open(&s->chr)) {
+-        fifo8_reset(&s->tx_fifo);
++        while (fifo8_num_used(&s->tx_fifo) > 0) {
++            uint8_t b = fifo8_pop(&s->tx_fifo);
++            espplay_uart_data(espplay_uart_index(s), &b, 1);
++        }
++        esp32_uart_update_irq(s);
+         return FALSE;
+     }
+ 
+@@ -256,6 +277,7 @@ static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque)
+         int r = qemu_chr_fe_write(&s->chr, &b, 1);
+         if (r == 1) {
+             fifo8_pop(&s->tx_fifo);
++            espplay_uart_data(espplay_uart_index(s), &b, 1);
+         } else {
+             s->tx_watch_handle = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
+                                                        uart_transmit, s);
+@@ -321,6 +343,15 @@ static void uart_receive(void *opaque, const uint8_t *buf, int size)
+     esp32_uart_update_irq(s);
+ }
+ 
++void esp32_uart_receive_bytes(void *opaque, const uint8_t *buf, int size);
++
++void esp32_uart_rx_feed(int uart, const uint8_t *data, int len)
++{
++    if (uart >= 0 && uart < 4 && espplay_uarts[uart] && len > 0) {
++        uart_receive(espplay_uarts[uart], data, len);
++    }
++}
++
+ static int uart_can_receive(void *opaque)
+ {
+     ESP32UARTState *s = ESP32_UART(opaque);
+@@ -385,6 +416,10 @@ static void esp32_uart_realize(DeviceState *dev, Error **errp)
+ {
+     ESP32UARTState *s = ESP32_UART(dev);
+ 
++    if (espplay_uart_count < 4) {
++        espplay_uarts[espplay_uart_count++] = s;
++    }
++
+     qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive,
+                              uart_event, NULL, s, NULL, true);
+ }
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 5e25782bea..813947c232 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -18,6 +18,7 @@
+ #include "hw/irq.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/gpio/esp32_gpio.h"
++#include "hw/misc/espplay_bridge.h"
+ 
+ 
+ 
+@@ -33,31 +34,69 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+     } else if (s->enable_off && addr == s->enable_off) {
+         r = s->gpio_enable;
+     } else if (s->in_off && addr == s->in_off) {
+-        /* Output-enabled pins loop back; undriven pins reflect pull-up state */
++        /* Output-enabled pins loop back; externally driven pins come from
++         * the ESP32 Playground bridge; undriven pins reflect pull-up state */
++        EspplayBridgeState *bp = espplay_bridge_get();
++        uint64_t iv = espplay_gpio_input_val(bp);
++        uint64_t im = espplay_gpio_input_mask(bp);
+         r = (s->gpio_out & s->gpio_enable) |
+-            (s->gpio_pullup & ~s->gpio_enable);
++            (iv & im & ~s->gpio_enable) |
++            (s->gpio_pullup & ~s->gpio_enable & ~im);
++    } else if (addr == 0x10) {
++        r = s->gpio_out >> 32;
++    } else if (addr == 0x2c) {
++        r = s->gpio_enable >> 32;
++    } else if (addr == 0x40) {
++        EspplayBridgeState *bp = espplay_bridge_get();
++        uint64_t iv = espplay_gpio_input_val(bp);
++        uint64_t im = espplay_gpio_input_mask(bp);
++        r = ((s->gpio_out & s->gpio_enable) |
++             (iv & im & ~s->gpio_enable) |
++             (s->gpio_pullup & ~s->gpio_enable & ~im)) >> 32;
+     }
+ 
+-    return r;
++    return (uint32_t)r;
+ }
+ 
+ static void esp32_gpio_write(void *opaque, hwaddr addr,
+                        uint64_t value, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
++    uint64_t before = s->gpio_out & s->gpio_enable;
+ 
+     if (s->out_off && addr == s->out_off) {
+-        s->gpio_out = (uint32_t)value;
++        s->gpio_out = (s->gpio_out & ~UINT64_C(0xffffffff)) | (uint32_t)value;
+     } else if (s->out_w1ts_off && addr == s->out_w1ts_off) {
+         s->gpio_out |= (uint32_t)value;
+     } else if (s->out_w1tc_off && addr == s->out_w1tc_off) {
+-        s->gpio_out &= ~(uint32_t)value;
++        s->gpio_out &= ~(uint64_t)(uint32_t)value;
+     } else if (s->enable_off && addr == s->enable_off) {
+-        s->gpio_enable = (uint32_t)value;
++        s->gpio_enable = (s->gpio_enable & ~UINT64_C(0xffffffff)) | (uint32_t)value;
+     } else if (s->enable_w1ts_off && addr == s->enable_w1ts_off) {
+         s->gpio_enable |= (uint32_t)value;
+     } else if (s->enable_w1tc_off && addr == s->enable_w1tc_off) {
+-        s->gpio_enable &= ~(uint32_t)value;
++        s->gpio_enable &= ~(uint64_t)(uint32_t)value;
++    } else if (addr == 0x10) {
++        s->gpio_out = (s->gpio_out & UINT64_C(0xffffffff)) | ((value & 0xff) << 32);
++    } else if (addr == 0x14) {
++        s->gpio_out |= (value & 0xff) << 32;
++    } else if (addr == 0x18) {
++        s->gpio_out &= ~((value & 0xff) << 32);
++    } else if (addr == 0x2c) {
++        s->gpio_enable = (s->gpio_enable & UINT64_C(0xffffffff)) | ((value & 0xff) << 32);
++    } else if (addr == 0x30) {
++        s->gpio_enable |= (value & 0xff) << 32;
++    } else if (addr == 0x34) {
++        s->gpio_enable &= ~((value & 0xff) << 32);
++    }
++
++    /* ESP32 Playground: report output level changes to the bridge */
++    uint64_t after = s->gpio_out & s->gpio_enable;
++    uint64_t changed = before ^ after;
++    for (int pin = 0; pin < (int)s->num_gpios; pin++) {
++        if (changed & (UINT64_C(1) << pin)) {
++            espplay_gpio_out_update(pin, (after >> pin) & 1);
++        }
+     }
+ }
+ 
+@@ -85,9 +124,9 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+     if (pin < s->num_gpios) {
+         s->iomux_regs[pin] = (uint32_t)value;
+         if (value & (1 << ESP_IOMUX_FUN_PU_BIT)) {
+-            s->gpio_pullup |= (1u << pin);
++            s->gpio_pullup |= (UINT64_C(1) << pin);
+         } else {
+-            s->gpio_pullup &= ~(1u << pin);
++            s->gpio_pullup &= ~(UINT64_C(1) << pin);
+         }
+     }
+ }
+@@ -115,6 +154,16 @@ static void esp32_gpio_init(Object *obj)
+     object_property_set_int(obj, "strap_mode", ESP32_STRAP_MODE_FLASH_BOOT, &error_fatal);
+     s->strap_offset = A_GPIO_STRAP;
+ 
++    /* Register offsets are identical across ESP32/S3/C3 GPIO blocks. */
++    s->num_gpios = ESP_GPIO_MAX_PINS;
++    s->out_off = 0x004;
++    s->out_w1ts_off = 0x008;
++    s->out_w1tc_off = 0x00C;
++    s->enable_off = 0x020;
++    s->enable_w1ts_off = 0x024;
++    s->enable_w1tc_off = 0x028;
++    s->in_off = 0x03C;
++
+     memory_region_init_io(&s->iomem, obj, &gpio_ops, s,
+                           TYPE_ESP32_GPIO, 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
+diff --git a/hw/i2c/esp32_i2c.c b/hw/i2c/esp32_i2c.c
+index 5f4022f0b1..86b85ade98 100644
+--- a/hw/i2c/esp32_i2c.c
++++ b/hw/i2c/esp32_i2c.c
+@@ -4,6 +4,40 @@
+ #include "qemu/error-report.h"
+ #include "hw/i2c/esp32_i2c.h"
+ #include "hw/irq.h"
++#include "hw/misc/espplay_internal.h"
++#include "qom/object.h"
++
++/* espplay slave dispatch: when an espplay device model (virtual sensor,
++ * display, ...) owns the target address, route the transfer to it instead
++ * of the generic i2c bus. Writes are batched for the whole write phase so
++ * models see the complete buffer (control byte + payload); reads are
++ * served in one call per read command. */
++static int esp_cur_addr = -1;
++static bool esp_cur_active;
++static uint8_t esp_wbuf[512];
++static int esp_wlen;
++
++static void esp_flush_wbuf(Esp32I2CState *s)
++{
++    if (esp_cur_active && esp_wlen > 0) {
++        espplay_i2c_slave_write(s->bus_nr, esp_cur_addr, esp_wbuf, esp_wlen);
++    }
++    esp_wlen = 0;
++}
++
++static bool esp_try_start(Esp32I2CState *s, uint8_t addr, bool is_read)
++{
++    esp_flush_wbuf(s);
++    esp_cur_active = false;
++    esp_cur_addr = -1;
++    if (espplay_i2c_slave_exists(s->bus_nr, addr)) {
++        esp_cur_active = true;
++        esp_cur_addr = addr;
++        esp_wlen = 0;
++        return true;
++    }
++    return false;
++}
+ 
+ static void esp32_i2c_do_transaction(Esp32I2CState * s);
+ static void esp32_i2c_update_irq(Esp32I2CState * s);
+@@ -180,7 +214,12 @@ static void esp32_i2c_do_transaction(Esp32I2CState * s)
+         char opcode = FIELD_EX32(cmd, I2C_CMD, OPCODE);
+         switch (opcode) {
+             case I2C_OPCODE_RSTART:
+-                i2c_end_transfer(s->bus);
++                esp_flush_wbuf(s);
++                if (!esp_cur_active) {
++                    i2c_end_transfer(s->bus);
++                }
++                esp_cur_active = false;
++                esp_cur_addr = -1;
+                 s->trans_ongoing = false;
+                 break;
+             case I2C_OPCODE_WRITE: {
+@@ -190,7 +229,9 @@ static void esp32_i2c_do_transaction(Esp32I2CState * s)
+                     uint8_t data = fifo8_pop(&s->tx_fifo);
+                     uint8_t addr = data >> 1;
+                     uint8_t is_read = data & 0x1;
+-                    if (i2c_start_transfer(s->bus, addr, is_read) != 0) {
++                    int start_err = esp_try_start(s, addr, is_read) ? 0
++                                    : i2c_start_transfer(s->bus, addr, is_read);
++                    if (start_err != 0) {
+                         /* NACK */
+                         if (FIELD_EX32(cmd, I2C_CMD, ACK_CHECK_EN)
+                             && FIELD_EX32(cmd, I2C_CMD, ACK_EXP) == 0) {
+@@ -205,24 +246,42 @@ static void esp32_i2c_do_transaction(Esp32I2CState * s)
+                 }
+                 for (size_t nbytes = 0; nbytes < length; ++nbytes) {
+                     uint8_t data = fifo8_pop(&s->tx_fifo);
+-                    i2c_send(s->bus, data);
++                    if (esp_cur_active) {
++                        if (esp_wlen < (int)sizeof(esp_wbuf)) {
++                            esp_wbuf[esp_wlen++] = data;
++                        }
++                    } else {
++                        i2c_send(s->bus, data);
++                    }
+                 }
+                 break;
+             }
+             case I2C_OPCODE_READ: {
+                 size_t length = FIELD_EX32(cmd, I2C_CMD, BYTE_NUM);
++                esp_flush_wbuf(s);
+                 for (size_t nbytes = 0; nbytes < length; ++nbytes) {
+                     if (fifo8_num_free(&s->rx_fifo) == 0) {
+                         error_report("esp32_i2c: RX FIFO overflow");
+                     } else {
+-                        uint8_t data = i2c_recv(s->bus);
++                        uint8_t data;
++                        if (esp_cur_active) {
++                            espplay_i2c_slave_read(s->bus_nr, esp_cur_addr,
++                                                  &data, 1);
++                        } else {
++                            data = i2c_recv(s->bus);
++                        }
+                         fifo8_push(&s->rx_fifo, data);
+                     }
+                 }
+                 break;
+             }
+             case I2C_OPCODE_STOP:
+-                i2c_end_transfer(s->bus);
++                esp_flush_wbuf(s);
++                if (!esp_cur_active) {
++                    i2c_end_transfer(s->bus);
++                }
++                esp_cur_active = false;
++                esp_cur_addr = -1;
+                 s->trans_ongoing = false;
+                 s->int_raw_reg = FIELD_DP32(s->int_raw_reg, I2C_INT_RAW, TRANS_COMPLETE, 1);
+                 stop_or_end = true;
+@@ -256,6 +315,17 @@ static void esp32_i2c_init(Object * obj)
+     sysbus_init_irq(sbd, &s->irq);
+ 
+     s->bus = i2c_init_bus(DEVICE(s), "i2c");
++    s->bus_nr = 0;
++    const char *comp = object_get_canonical_path_component(OBJECT(s));
++    if (comp && comp[0] == 'i') {
++        const char *d = comp;
++        while (*d && !g_ascii_isdigit(*d)) {
++            d++;
++        }
++        if (*d) {
++            s->bus_nr = atoi(d);
++        }
++    }
+ 
+     fifo8_create(&s->tx_fifo, ESP32_I2C_FIFO_LENGTH);
+     fifo8_create(&s->rx_fifo, ESP32_I2C_FIFO_LENGTH);
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index 1bb2435f48..fe6ef8bd1f 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -27,6 +27,9 @@
+ 
+ #define ESP32_DPORT_SIZE        (DR_REG_DPORT_APB_BASE - DR_REG_DPORT_BASE)
+ 
++#define DPORT_BT_LPCK_DIV_INT  0x0d4
++#define DPORT_BT_LPCK_DIV_FRAC 0x0d8
++
+ #define MMU_RANGE_SIZE          (ESP32_CACHE_PAGES_PER_REGION * sizeof(uint32_t))
+ #define MMU_RANGE_LAST          (MMU_RANGE_SIZE - sizeof(uint32_t))
+ 
+@@ -119,6 +122,12 @@ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
+     case APP_IRAM0_MMU_FIRST ... APP_IRAM0_MMU_LAST:
+         r = get_mmu_entry(&s->cache_state[1].iram0, APP_IRAM0_MMU_FIRST, addr);
+         break;
++    case DPORT_BT_LPCK_DIV_INT:
++        r = s->bt_lpclk_div_int;
++        break;
++    case DPORT_BT_LPCK_DIV_FRAC:
++        r = s->bt_lpclk_div_frac;
++        break;
+     case A_DPORT_SLAVE_SPI_CONFIG:
+         r = s->slave_spi_config_reg;
+         break;
+@@ -151,6 +160,15 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
+         break;
+     case A_DPORT_APPCPU_BOOT_ADDR:
+         s->appcpu_boot_addr = value;
++        /* The guest programs DPORT_APPCPU_BOOT_ADDR to tell the app CPU where to
++         * start executing once released from reset. QEMU does not load a real ESP32
++         * ROM for the app CPU, so its reset vector is erased flash (0xFF) and CPU1
++         * would otherwise strand there. Pulse the app-cpu reset so the SOC reset
++         * handler (esp32.c, target code) can start CPU1 from the configured boot
++         * address instead of the invalid reset vector. */
++        if (value) {
++            qemu_irq_pulse(s->appcpu_reset_req);
++        }
+         break;
+     case A_DPORT_CPU_PER_CONF:
+         s->cpuperiod_sel = value & R_DPORT_CPU_PER_CONF_CPUPERIOD_SEL_MASK;
+@@ -221,6 +239,12 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
+     case APP_IRAM0_MMU_FIRST ... APP_IRAM0_MMU_LAST:
+         set_mmu_entry(&s->cache_state[1].iram0, APP_IRAM0_MMU_FIRST, addr, value);
+         break;
++    case DPORT_BT_LPCK_DIV_INT:
++        s->bt_lpclk_div_int = value & 0x1fff;
++        break;
++    case DPORT_BT_LPCK_DIV_FRAC:
++        s->bt_lpclk_div_frac = value & 0x0fffffff;
++        break;
+     case A_DPORT_SLAVE_SPI_CONFIG:
+         s->slave_spi_config_reg = value;
+         qemu_set_irq(s->flash_enc_en_gpio, FIELD_EX32(value, DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_ENCRYPT_ENABLE));
+@@ -368,6 +392,8 @@ static void esp32_dport_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32DportState *s = ESP32_DPORT(obj);
+ 
++    s->bt_lpclk_div_int = 0xff;
++    s->bt_lpclk_div_frac = 0x02001001;
+     s->appcpu_boot_addr = 0;
+     s->appcpu_clkgate_state = false;
+     s->appcpu_reset_state = true;
+diff --git a/hw/misc/esp32_ledc.c b/hw/misc/esp32_ledc.c
+index 9cebea9821..643a9cf0f4 100644
+--- a/hw/misc/esp32_ledc.c
++++ b/hw/misc/esp32_ledc.c
+@@ -3,6 +3,7 @@
+ #include "qemu/log.h"
+ #include "qapi/error.h"
+ #include "hw/misc/esp32_ledc.h"
++#include "hw/misc/espplay_bridge.h"
+ 
+ #define ESP32_LEDC_REGS_SIZE (A_LEDC_CONF_REG + 4)
+ 
+@@ -99,8 +100,22 @@ static void esp32_ledc_write(void *opaque, hwaddr addr,
+     case A_LEDC_LSCH5_DUTY_REG:
+     case A_LEDC_LSCH6_DUTY_REG:
+     case A_LEDC_LSCH7_DUTY_REG:
+-        led_set_intensity(&s->led[(addr - A_LEDC_HSCH0_DUTY_REG) / 0x14], esp32_ledc_get_percent(s, value, addr));
++        {
++        int ch = (addr - A_LEDC_HSCH0_DUTY_REG) / 0x14;
++        uint32_t pct = esp32_ledc_get_percent(s, value, addr);
++        led_set_intensity(&s->led[ch], pct);
++        int tsel = ch < 8 ? (s->channel_conf0_reg[ch] & 3)
++                          : ((s->channel_conf0_reg[ch] & 3) + 4);
++        int tres = s->duty_res[tsel];
++        uint32_t conf = s->timer_conf_reg[tsel];
++        uint32_t divi = (conf >> 17) & 0xFF;
++        uint32_t divf = (conf >> 13) & 0xF;
++        uint32_t div = divi ? divi : 1;
++        uint32_t timer_hz = 80000000u / (div + (divf ? divf / 16 : 0));
++        uint32_t pwm_hz = tres ? (timer_hz >> tres) : timer_hz;
++        espplay_ledc_update(tsel, pwm_hz, ch, pct * 100);
+         break;
++        }
+     }
+ 
+ }
+diff --git a/hw/misc/espplay_ble.c b/hw/misc/espplay_ble.c
+new file mode 100644
+index 0000000000..30707ee34a
+--- /dev/null
++++ b/hw/misc/espplay_ble.c
+@@ -0,0 +1,126 @@
++/*
++ * ESP32 Playground - VHCI (virtual HCI) seam for BLE
++ *
++ * Firmware-side esp_vhci_host_* / esp_bt_controller_* calls are intercepted;
++ * HCI packets flow to the backend virtual controller.
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/misc/espplay_internal.h"
++#if defined(TARGET_XTENSA)
++#include "target/xtensa/cpu.h"
++#elif defined(TARGET_RISCV)
++#include "target/riscv/cpu.h"
++#endif
++
++#define ESP_OK 0
++#define ESP_BT_CONTROLLER_STATUS_ENABLED 2
++
++static struct {
++    bool callback_registered;
++    uint32_t recv_cb;
++    bool send_available;
++    int controller_status;
++} B = { .send_available = true, .controller_status = 0 };
++
++typedef struct {
++    uint8_t *data;
++    int len;
++} HciCtx;
++
++void espplay_hci_call_done(uint32_t r0, uint32_t r1, void *ctx)
++{
++    g_free(ctx);
++}
++
++void espplay_hci_malloc_done(uint32_t r0, uint32_t r1, void *ctx)
++{
++    HciCtx *c = ctx;
++    CPUState *cpu = qemu_get_cpu(0);
++    if (r0 == 0 || !cpu) {
++        g_free(c);
++        return;
++    }
++    cpu_memory_rw_debug(cpu, r0, c->data, c->len, true);
++    uint32_t args[2] = { r0, (uint32_t)c->len };
++    espplay_qcall_request(B.recv_cb, args, 2, espplay_hci_call_done, c);
++}
++
++void espplay_hci_down(const uint8_t *data, int len)
++{
++    if (!B.recv_cb || len <= 0) {
++        return;
++    }
++    uint32_t malloc_addr = 0;
++    if (!espplay_sym_lookup("malloc", &malloc_addr)) {
++        return;
++    }
++    HciCtx *c = g_malloc(sizeof(*c) + len);
++    c->data = (uint8_t *)(c + 1);
++    c->len = len;
++    memcpy(c->data, data, len);
++    uint32_t args[1] = { (uint32_t)len };
++    espplay_qcall_request(malloc_addr, args, 1, espplay_hci_malloc_done, c);
++}
++
++bool espplay_hook_ble_fn(CPUState *cpu, uint32_t pc, const char *sym)
++{
++    if (strcmp(sym, "esp_vhci_host_register_callback") == 0) {
++        B.recv_cb = espplay_get_arg(cpu, 0);
++        B.callback_registered = true;
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_vhci_host_send_packet") == 0) {
++        uint32_t buf = espplay_get_arg(cpu, 0);
++        int len = espplay_get_arg(cpu, 1);
++        if (len > 0 && len <= 512) {
++            uint8_t pkt[512];
++            cpu_memory_rw_debug(cpu, buf, pkt, len, false);
++            EspplayBridgeState *s = espplay_bridge_get();
++            uint8_t *p = g_malloc(2 + len);
++            p[0] = len & 0xFF;
++            p[1] = (len >> 8) & 0xFF;
++            memcpy(p + 2, pkt, len);
++            espplay_send_msg(s, ESPPLAY_MSG_HCI_UP, p, 2 + len);
++            g_free(p);
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_vhci_host_check_send_available") == 0) {
++        espplay_set_ret(cpu, B.send_available ? 1 : 0, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_bt_controller_init") == 0 ||
++        strcmp(sym, "esp_bt_controller_enable") == 0 ||
++        strcmp(sym, "esp_bt_controller_mem_release") == 0 ||
++        strcmp(sym, "esp_bt_controller_mem_acquire") == 0) {
++        if (strcmp(sym, "esp_bt_controller_enable") == 0) {
++            B.controller_status = ESP_BT_CONTROLLER_STATUS_ENABLED;
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_bt_controller_disable") == 0) {
++        B.controller_status = 0;
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_bt_controller_deinit") == 0) {
++        B.controller_status = 0;
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_bt_controller_get_status") == 0) {
++        espplay_set_ret(cpu, B.controller_status, 0);
++        return true;
++    }
++    return false;
++}
+diff --git a/hw/misc/espplay_bridge.c b/hw/misc/espplay_bridge.c
+new file mode 100644
+index 0000000000..fedd30a0c2
+--- /dev/null
++++ b/hw/misc/espplay_bridge.c
+@@ -0,0 +1,417 @@
++/*
++ * ESP32 Playground - host bridge device implementation
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "net/net.h"
++#include "net/eth.h"
++#include "exec/address-spaces.h"
++#include "hw/misc/espplay_bridge.h"
++#include "hw/misc/espplay_internal.h"
++
++static EspplayBridgeState *espplay_singleton;
++static qemu_irq espplay_sd_cs;
++static int espplay_sd_cs_pin = -1;
++
++void espplay_sd_attach(qemu_irq cs, int pin)
++{
++    espplay_sd_cs = cs;
++    espplay_sd_cs_pin = pin;
++    qemu_set_irq(cs, 1);
++}
++
++EspplayBridgeState *espplay_bridge_get(void)
++{
++    return espplay_singleton;
++}
++
++void espplay_send_msg(EspplayBridgeState *s, uint8_t type,
++                      const uint8_t *payload, uint32_t plen)
++{
++    uint8_t hdr[5];
++    uint32_t len = 1 + plen;
++    hdr[0] = len & 0xFF;
++    hdr[1] = (len >> 8) & 0xFF;
++    hdr[2] = (len >> 16) & 0xFF;
++    hdr[3] = (len >> 24) & 0xFF;
++    hdr[4] = type;
++    if (!s || !qemu_chr_fe_backend_connected(&s->chr)) {
++        return;
++    }
++    qemu_chr_fe_write(&s->chr, hdr, 5);
++    if (plen) {
++        qemu_chr_fe_write(&s->chr, payload, plen);
++    }
++}
++
++void espplay_gpio_out_update(int pin, int level)
++{
++    uint8_t p[2] = { (uint8_t)pin, (uint8_t)(level ? 1 : 0) };
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_GPIO_LEVEL, p, 2);
++    espplay_tft_gpio_update(pin, level);
++    espplay_touch_gpio_update(pin, level);
++    if (espplay_sd_cs && pin == espplay_sd_cs_pin) qemu_set_irq(espplay_sd_cs, level);
++}
++
++void espplay_gpio_mode_update(int pin, int mode, int pull)
++{
++    uint8_t p[3] = { (uint8_t)pin, (uint8_t)mode, (uint8_t)pull };
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_GPIO_MODE, p, 3);
++}
++
++void espplay_ledc_update(int timer, uint32_t freq, int channel, uint32_t duty_permyriad)
++{
++    uint8_t p[10];
++    p[0] = (uint8_t)timer;
++    p[1] = freq & 0xFF;
++    p[2] = (freq >> 8) & 0xFF;
++    p[3] = (freq >> 16) & 0xFF;
++    p[4] = (freq >> 24) & 0xFF;
++    p[5] = (uint8_t)channel;
++    p[6] = duty_permyriad & 0xFF;
++    p[7] = (duty_permyriad >> 8) & 0xFF;
++    p[8] = (duty_permyriad >> 16) & 0xFF;
++    p[9] = (duty_permyriad >> 24) & 0xFF;
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_LEDC, p, 10);
++}
++
++void espplay_rmt_frame(int channel, const uint8_t *bytes, size_t len)
++{
++    if (len > 1024) {
++        len = 1024;
++    }
++    uint8_t *p = g_malloc(3 + len);
++    p[0] = (uint8_t)channel;
++    p[1] = len & 0xFF;
++    p[2] = (len >> 8) & 0xFF;
++    memcpy(p + 3, bytes, len);
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_RMT_FRAME, p, 3 + len);
++    g_free(p);
++}
++
++void espplay_i2c_write(int bus, int addr, const uint8_t *bytes, size_t len)
++{
++    if (len > 2048) {
++        len = 2048;
++    }
++    uint8_t *p = g_malloc(4 + len);
++    p[0] = (uint8_t)bus;
++    p[1] = (uint8_t)addr;
++    p[2] = len & 0xFF;
++    p[3] = (len >> 8) & 0xFF;
++    memcpy(p + 4, bytes, len);
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_I2C_WRITE, p, 4 + len);
++    g_free(p);
++}
++
++void espplay_uart_data(int uart, const uint8_t *bytes, size_t len)
++{
++    if (len > 2048) {
++        len = 2048;
++    }
++    uint8_t *p = g_malloc(3 + len);
++    p[0] = (uint8_t)uart;
++    p[1] = len & 0xFF;
++    p[2] = (len >> 8) & 0xFF;
++    memcpy(p + 3, bytes, len);
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_UART_DATA, p, 3 + len);
++    g_free(p);
++}
++
++void espplay_log(const char *fmt, ...)
++{
++    char buf[512];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, ap);
++    va_end(ap);
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_LOG,
++                     (const uint8_t *)buf, strlen(buf));
++}
++
++uint64_t espplay_gpio_input_val(EspplayBridgeState *s)
++{
++    return s ? s->gpio_input_val : 0;
++}
++
++uint64_t espplay_gpio_input_mask(EspplayBridgeState *s)
++{
++    return s ? s->gpio_input_mask : 0;
++}
++
++uint16_t espplay_adc_value(EspplayBridgeState *s, int channel, bool *has)
++{
++    if (!s || channel < 0 || channel >= 32) {
++        *has = false;
++        return 0;
++    }
++    *has = (s->adc_mask >> channel) & 1;
++    return s->adc_value[channel];
++}
++
++/* ------------------------------------------------------------------ NIC */
++
++static ssize_t espplay_net_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++    EspplayBridgeState *s = qemu_get_nic_opaque(nc);
++    uint8_t *p = g_malloc(2 + size);
++    p[0] = size & 0xFF;
++    p[1] = (size >> 8) & 0xFF;
++    memcpy(p + 2, buf, size);
++    espplay_send_msg(s, ESPPLAY_MSG_WIFI_RX_FRAME, p, 2 + size);
++    g_free(p);
++    espplay_wifi_frame_rx(buf, size);
++    return size;
++}
++
++static NetClientInfo espplay_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = espplay_net_receive,
++};
++
++void espplay_wifi_frame_tx(const uint8_t *buf, size_t size)
++{
++    EspplayBridgeState *s = espplay_bridge_get();
++    if (s && s->nic) {
++        uint8_t *p = g_malloc(2 + size);
++        p[0] = size & 0xFF;
++        p[1] = (size >> 8) & 0xFF;
++        memcpy(p + 2, buf, size);
++        espplay_send_msg(s, ESPPLAY_MSG_WIFI_TX_FRAME, p, 2 + size);
++        g_free(p);
++        qemu_send_packet(qemu_get_queue(s->nic), buf, size);
++    }
++}
++
++/* ------------------------------------------------------- command dispatch */
++
++static void espplay_handle_cmd(EspplayBridgeState *s, uint8_t type,
++                               const uint8_t *p, uint32_t len)
++{
++    switch (type) {
++    case ESPPLAY_CMD_PING:
++        espplay_send_msg(s, ESPPLAY_MSG_HELLO, (const uint8_t[]){ 1, 0, 0, 0, s->chip_id }, 5);
++        break;
++    case ESPPLAY_CMD_GPIO_INPUT:
++        if (len >= 2 && p[0] < 40) {
++            if (p[1] & 1) {
++                s->gpio_input_val |= UINT64_C(1) << p[0];
++            } else {
++                s->gpio_input_val &= ~(UINT64_C(1) << p[0]);
++            }
++            s->gpio_input_mask |= UINT64_C(1) << p[0];
++            espplay_gpio_input_changed(s, p[0]);
++        }
++        break;
++    case ESPPLAY_CMD_ADC_VALUE:
++        if (len >= 3 && p[0] < 32) {
++            s->adc_value[p[0]] = p[1] | (p[2] << 8);
++            s->adc_mask |= UINT64_C(1) << p[0];
++        }
++        break;
++    case ESPPLAY_CMD_SENSOR_CFG:
++        espplay_sensor_cfg(p, len);
++        break;
++    case ESPPLAY_CMD_I2CDEV_ATTACH:
++        if (len >= 3) {
++            /* wire order is u8 dev/kind, u8 bus, u8 addr (backend "i2cAttach") */
++            espplay_i2cdev_attach(p[1], p[2], p[0]);
++        }
++        break;
++    case ESPPLAY_CMD_WIFI_CONFIG:
++        if (len >= 2) {
++            uint32_t n = p[0] | (p[1] << 8);
++            if (n > sizeof(s->wifi_json) - 1) {
++                n = sizeof(s->wifi_json) - 1;
++            }
++            if (len >= 2 + n) {
++                memcpy(s->wifi_json, p + 2, n);
++                s->wifi_json[n] = 0;
++                s->wifi_json_len = n;
++                espplay_wifi_config_updated(s);
++            }
++        }
++        break;
++    case ESPPLAY_CMD_WIFI_RESULT:
++        if (len >= 3) {
++            espplay_wifi_connect_result(p[0], (int8_t)p[1], p[2],
++                                        len >= 9 ? p + 3 : NULL,
++                                        len >= 10 ? p[9] : 0);
++        }
++        break;
++    case ESPPLAY_MSG_WIFI_EVENT:
++        if (len >= 1) {
++            espplay_wifi_bridge_event(p[0], len >= 2 ? p[1] : 0);
++        }
++        break;
++    case ESPPLAY_CMD_WIFI_SIM:
++        if (len >= 2) {
++            espplay_wifi_sim_event(p[0], p[1]);
++        }
++        break;
++    case ESPPLAY_CMD_HCI_DOWN:
++        if (len >= 2) {
++            uint32_t n = p[0] | (p[1] << 8);
++            if (len >= 2 + n) {
++                espplay_hci_down(p + 2, n);
++            }
++        }
++        break;
++    case ESPPLAY_CMD_UART_INPUT:
++        if (len >= 3) {
++            uint32_t n = p[1] | (p[2] << 8);
++            if (len >= 3 + n) {
++                espplay_uart_input(p[0], p + 3, n);
++            }
++        }
++        break;
++    case ESPPLAY_CMD_TOUCH:
++        if (len >= 5) espplay_touch_input(s, p[0], p[1] | (p[2] << 8), p[3] | (p[4] << 8));
++        break;
++    case ESPPLAY_CMD_STATE_RESET:
++        s->gpio_input_mask = 0;
++        s->adc_mask = 0;
++        espplay_state_reset();
++        break;
++    default:
++        break;
++    }
++}
++
++static int espplay_chr_can_receive(void *opaque)
++{
++    return 4096;
++}
++
++static void espplay_chr_read(void *opaque, const uint8_t *buf, int size)
++{
++    EspplayBridgeState *s = ESPPLAY_BRIDGE(opaque);
++    if (s->rxbuf_len + size > s->rxbuf_cap) {
++        s->rxbuf_cap = (s->rxbuf_len + size + 4095) & ~4095;
++        s->rxbuf = g_realloc(s->rxbuf, s->rxbuf_cap);
++    }
++    memcpy(s->rxbuf + s->rxbuf_len, buf, size);
++    s->rxbuf_len += size;
++
++    for (;;) {
++        if (s->rxbuf_len < 5) {
++            return;
++        }
++        uint32_t mlen = s->rxbuf[0] | (s->rxbuf[1] << 8) | (s->rxbuf[2] << 16) | (s->rxbuf[3] << 24);
++        if (mlen == 0 || mlen > 65536) {
++            memmove(s->rxbuf, s->rxbuf + 1, --s->rxbuf_len);
++            continue;
++        }
++        if (s->rxbuf_len < 4 + mlen) {
++            return;
++        }
++        uint8_t type = s->rxbuf[4];
++        espplay_handle_cmd(s, type, s->rxbuf + 5, mlen - 1);
++        uint32_t used = 4 + mlen;
++        memmove(s->rxbuf, s->rxbuf + used, s->rxbuf_len - used);
++        s->rxbuf_len -= used;
++    }
++}
++
++/* ----------------------------------------------------------- device glue */
++
++static void espplay_realize(DeviceState *dev, Error **errp)
++{
++    EspplayBridgeState *s = ESPPLAY_BRIDGE(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, espplay_chr_can_receive,
++                             espplay_chr_read, NULL, NULL, s, NULL, true);
++
++    s->nic = qemu_new_nic(&espplay_net_info, &s->nic_conf,
++                          object_get_typename(OBJECT(dev)), dev->id,
++                          &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->nic_conf.macaddr.a);
++
++    /* Map the qcall completion cave: executable RAM at a SoC address the
++     * firmware never uses (IROM window gap on ESP32/S3, SRAM gap on C3). */
++    if (s->cave_addr) {
++        memory_region_init_ram(&s->cave_mr, OBJECT(dev), "espplay.cave", 256,
++                               &error_fatal);
++        memory_region_add_subregion(get_system_memory(), s->cave_addr,
++                                    &s->cave_mr);
++    }
++
++    espplay_singleton = s;
++    espplay_hooks_init(s);
++    espplay_tft_configure(s);
++    espplay_touch_configure(s);
++    espplay_send_msg(s, ESPPLAY_MSG_HELLO, (const uint8_t[]){ 1, 0, 0, 0, s->chip_id }, 5);
++}
++
++static void espplay_unrealize(DeviceState *dev)
++{
++    EspplayBridgeState *s = ESPPLAY_BRIDGE(dev);
++    if (espplay_singleton == s) {
++        espplay_singleton = NULL;
++    }
++}
++
++static Property espplay_properties[] = {
++    DEFINE_PROP_CHR("chardev", EspplayBridgeState, chr),
++    DEFINE_PROP_NETDEV("netdev", EspplayBridgeState, nic_conf.peers),
++    DEFINE_PROP_UINT8("chip-id", EspplayBridgeState, chip_id, 0),
++    DEFINE_PROP_STRING("elf", EspplayBridgeState, elf_path),
++    DEFINE_PROP_UINT32("cave-addr", EspplayBridgeState, cave_addr, 0x400A0000),
++    DEFINE_PROP_INT32("touch-bus", EspplayBridgeState, touch_bus, -1),
++    DEFINE_PROP_INT32("touch-cs-pin", EspplayBridgeState, touch_cs_pin, 33),
++    DEFINE_PROP_INT32("touch-irq-pin", EspplayBridgeState, touch_irq_pin, 36),
++    DEFINE_PROP_INT32("tft-bus", EspplayBridgeState, tft_bus, -1),
++    DEFINE_PROP_INT32("tft-dc-pin", EspplayBridgeState, tft_dc_pin, 2),
++    DEFINE_PROP_UINT32("tft-w", EspplayBridgeState, tft_w, 240),
++    DEFINE_PROP_UINT32("tft-h", EspplayBridgeState, tft_h, 320),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void espplay_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = espplay_realize;
++    dc->unrealize = espplay_unrealize;
++    dc->user_creatable = true;
++    device_class_set_props(dc, espplay_properties);
++}
++
++static void espplay_init(Object *obj)
++{
++    EspplayBridgeState *s = ESPPLAY_BRIDGE(obj);
++    s->nic_conf.macaddr.a[0] = 0x52;
++    s->nic_conf.macaddr.a[1] = 0x54;
++    s->nic_conf.macaddr.a[2] = 0x00;
++    s->nic_conf.macaddr.a[3] = 0x12;
++    s->nic_conf.macaddr.a[4] = 0x34;
++    s->nic_conf.macaddr.a[5] = 0x56;
++}
++
++static const TypeInfo espplay_info = {
++    .name = TYPE_ESPPLAY_BRIDGE,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(EspplayBridgeState),
++    .instance_init = espplay_init,
++    .class_init = espplay_class_init,
++};
++
++static void espplay_register_types(void)
++{
++    type_register_static(&espplay_info);
++}
++
++type_init(espplay_register_types)
+diff --git a/hw/misc/espplay_core.c b/hw/misc/espplay_core.c
+new file mode 100644
+index 0000000000..53fe9bfe10
+--- /dev/null
++++ b/hw/misc/espplay_core.c
+@@ -0,0 +1,854 @@
++/*
++ * ESP32 Playground - core state, virtual sensor/I2C slave models
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/misc/espplay_internal.h"
++#if defined(TARGET_XTENSA)
++#include "target/xtensa/cpu.h"
++#elif defined(TARGET_RISCV)
++#include "target/riscv/cpu.h"
++#endif
++
++void espplay_send_display_frame(const uint8_t *meta, const uint8_t *fb, int len);
++void espplay_send_lcd_frame(const uint8_t *meta, const uint8_t *lines, int len);
++
++/* --------------------------------------------------------- hook table */
++
++EspplayHook espplay_hooks[] = {
++    { "esp_wifi_init", espplay_hook_wifi_fn },
++    { "esp_wifi_init_internal", espplay_hook_wifi_fn },
++    { "esp_wifi_deinit", espplay_hook_wifi_fn },
++    { "esp_wifi_set_mode", espplay_hook_wifi_fn },
++    { "esp_wifi_get_mode", espplay_hook_wifi_fn },
++    { "esp_wifi_set_config", espplay_hook_wifi_fn },
++    { "esp_wifi_get_config", espplay_hook_wifi_fn },
++    { "esp_wifi_start", espplay_hook_wifi_fn },
++    { "esp_wifi_stop", espplay_hook_wifi_fn },
++    { "esp_wifi_connect", espplay_hook_wifi_fn },
++    { "esp_wifi_disconnect", espplay_hook_wifi_fn },
++    { "esp_wifi_scan_start", espplay_hook_wifi_fn },
++    { "esp_wifi_scan_stop", espplay_hook_wifi_fn },
++    { "esp_wifi_scan_get_ap_num", espplay_hook_wifi_fn },
++    { "esp_wifi_scan_get_ap_records", espplay_hook_wifi_fn },
++    { "esp_wifi_scan_get_ap_info", espplay_hook_wifi_fn },
++    { "esp_wifi_sta_get_ap_info", espplay_hook_wifi_fn },
++    { "esp_wifi_get_ip_info", espplay_hook_wifi_fn },
++    { "esp_wifi_set_ps", espplay_hook_wifi_fn },
++    { "esp_wifi_set_max_tx_power", espplay_hook_wifi_fn },
++    { "esp_wifi_set_channel", espplay_hook_wifi_fn },
++    { "esp_wifi_get_mac", espplay_hook_wifi_fn },
++    { "esp_wifi_set_mac", espplay_hook_wifi_fn },
++    { "esp_wifi_internal_tx", espplay_hook_wifi_fn },
++    { "esp_wifi_internal_reg_rxcb", espplay_hook_wifi_fn },
++    { "esp_wifi_internal_free_rx_buffer", espplay_hook_wifi_fn },
++    { "esp_wifi_set_log_level", espplay_hook_wifi_fn },
++    { "esp_wifi_internal_set_log_level", espplay_hook_wifi_fn },
++    { "esp_wifi_ap_get_sta_list", espplay_hook_wifi_fn },
++
++    { "esp_vhci_host_register_callback", espplay_hook_ble_fn },
++    { "esp_vhci_host_send_packet", espplay_hook_ble_fn },
++    { "esp_vhci_host_check_send_available", espplay_hook_ble_fn },
++    { "esp_bt_controller_init", espplay_hook_ble_fn },
++    { "esp_bt_controller_enable", espplay_hook_ble_fn },
++    { "esp_bt_controller_disable", espplay_hook_ble_fn },
++    { "esp_bt_controller_deinit", espplay_hook_ble_fn },
++    { "esp_bt_controller_mem_release", espplay_hook_ble_fn },
++    { "esp_bt_controller_mem_acquire", espplay_hook_ble_fn },
++    { "esp_bt_controller_get_status", espplay_hook_ble_fn },
++};
++
++const int espplay_hooks_count =
++    (int)(sizeof(espplay_hooks) / sizeof(espplay_hooks[0]));
++
++/* ------------------------------------------------------ gpio input reg */
++
++void espplay_gpio_input_changed(EspplayBridgeState *s, int pin)
++{
++    /* Polled via espplay_gpio_input_val/mask in the GPIO model; a change
++     * notification hook for interrupt-driven GPIO is registered by the
++     * GPIO model through espplay_gpio_register() when needed. */
++    (void)s;
++    (void)pin;
++}
++
++/* -------------------------------------------------------- i2c plumbing */
++
++typedef struct {
++    int bus, addr;
++    const struct EspplayI2cSlaveOps *ops;
++    void *opaque;
++    bool used;
++} EspplayI2cSlave;
++
++static EspplayI2cSlave i2c_slaves[16];
++
++void espplay_i2c_register_slave(int bus, int addr,
++                                const struct EspplayI2cSlaveOps *ops,
++                                void *opaque)
++{
++    for (int i = 0; i < 16; i++) {
++        if (!i2c_slaves[i].used) {
++            i2c_slaves[i] = (EspplayI2cSlave){ bus, addr, ops, opaque, true };
++            return;
++        }
++    }
++}
++
++void espplay_i2c_unregister_slave(int bus, int addr)
++{
++    for (int i = 0; i < 16; i++) {
++        if (i2c_slaves[i].used && i2c_slaves[i].bus == bus &&
++            i2c_slaves[i].addr == addr) {
++            i2c_slaves[i].used = false;
++        }
++    }
++}
++
++int espplay_i2c_slave_write(int bus, int addr, const uint8_t *buf, int len)
++{
++    for (int i = 0; i < 16; i++) {
++        if (i2c_slaves[i].used && i2c_slaves[i].bus == bus &&
++            i2c_slaves[i].addr == addr) {
++            return i2c_slaves[i].ops->write(i2c_slaves[i].opaque, buf, len);
++        }
++    }
++    return -1;
++}
++
++int espplay_i2c_slave_read(int bus, int addr, uint8_t *buf, int len)
++{
++    for (int i = 0; i < 16; i++) {
++        if (i2c_slaves[i].used && i2c_slaves[i].bus == bus &&
++            i2c_slaves[i].addr == addr) {
++            return i2c_slaves[i].ops->read(i2c_slaves[i].opaque, buf, len);
++        }
++    }
++    return -1;
++}
++
++bool espplay_i2c_slave_exists(int bus, int addr)
++{
++    for (int i = 0; i < 16; i++) {
++        if (i2c_slaves[i].used && i2c_slaves[i].bus == bus &&
++            i2c_slaves[i].addr == addr) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* ------------------------------------------------- virtual I2C devices */
++
++typedef struct {
++    uint8_t regs[256];
++    uint8_t ptr;
++} Bme280State;
++
++static int bme280_write(void *opaque, const uint8_t *buf, int len)
++{
++    Bme280State *st = opaque;
++    if (len >= 1) {
++        st->ptr = buf[0];
++    }
++    for (int i = 1; i < len; i++) {
++        st->regs[st->ptr] = buf[i];
++        st->ptr++;
++    }
++    return 0;
++}
++
++static int bme280_read(void *opaque, uint8_t *buf, int len)
++{
++    Bme280State *st = opaque;
++    for (int i = 0; i < len; i++) {
++        buf[i] = st->regs[st->ptr];
++        st->ptr++;
++    }
++    return len;
++}
++
++static const struct EspplayI2cSlaveOps bme280_ops = { bme280_read, bme280_write, NULL };
++
++static void bme280_init(Bme280State *st, float temp_c, float hum, float press_pa)
++{
++    memset(st->regs, 0, sizeof(st->regs));
++    st->regs[0xD0] = 0x60; /* chip id */
++    /* dig_T1..3 */
++    st->regs[0x88] = 0x6C; st->regs[0x89] = 0x6E;
++    st->regs[0x8A] = 0x43; st->regs[0x8B] = 0x67;
++    st->regs[0x8C] = 0x00; st->regs[0x8D] = 0x00;
++    /* dig_P1..9 */
++    st->regs[0x8E] = 0x8F; st->regs[0x8F] = 0x5B;
++    st->regs[0x90] = 0xD8; st->regs[0x91] = 0xD6;
++    st->regs[0x92] = 0x0B; st->regs[0x93] = 0x34;
++    st->regs[0x94] = 0x2C; st->regs[0x95] = 0x89;
++    st->regs[0x96] = 0x08; st->regs[0x97] = 0x00;
++    st->regs[0x98] = 0xF9; st->regs[0x99] = 0xFF;
++    st->regs[0x9A] = 0x8C; st->regs[0x9B] = 0x35;
++    st->regs[0x9C] = 0xF8; st->regs[0x9D] = 0xF6;
++    st->regs[0x9E] = 0x6B; st->regs[0x9F] = 0x00;
++    /* dig_H1..H6 */
++    st->regs[0xA1] = 49;
++    st->regs[0xE1] = 0x01; st->regs[0xE2] = 0x0F;
++    st->regs[0xE3] = 0x00;
++    st->regs[0xE4] = 0x13;
++    st->regs[0xE5] = 0x86;
++    st->regs[0xE6] = 0x01;
++    st->regs[0xF2] = 0x01;
++    st->regs[0xF4] = 0x25;
++    (void)temp_c; (void)hum; (void)press_pa;
++    int32_t raw_t = 519888;
++    int32_t raw_h = 30000;
++    int32_t raw_p = 415148;
++    st->regs[0xFA] = (raw_t >> 12) & 0xFF;
++    st->regs[0xFB] = (raw_t >> 4) & 0xFF;
++    st->regs[0xFC] = (raw_t << 4) & 0xF0;
++    st->regs[0xFD] = (raw_h >> 8) & 0xFF;
++    st->regs[0xFE] = raw_h & 0xFF;
++    st->regs[0xF7] = (raw_p >> 12) & 0xFF;
++    st->regs[0xF8] = (raw_p >> 4) & 0xFF;
++    st->regs[0xF9] = (raw_p << 4) & 0xF0;
++}
++
++typedef struct {
++    uint8_t regs[256];
++    uint8_t ptr;
++} Mpu6050State;
++
++static int mpu_write(void *opaque, const uint8_t *buf, int len)
++{
++    Mpu6050State *st = opaque;
++    if (len >= 1) {
++        st->ptr = buf[0];
++    }
++    for (int i = 1; i < len; i++) {
++        st->regs[st->ptr] = buf[i];
++        st->ptr++;
++    }
++    return 0;
++}
++
++static int mpu_read(void *opaque, uint8_t *buf, int len)
++{
++    Mpu6050State *st = opaque;
++    for (int i = 0; i < len; i++) {
++        buf[i] = st->regs[st->ptr];
++        st->ptr++;
++    }
++    return len;
++}
++
++static const struct EspplayI2cSlaveOps mpu_ops = { mpu_read, mpu_write, NULL };
++
++static void mpu6050_init(Mpu6050State *st, int16_t ax, int16_t ay, int16_t az,
++                         int16_t gx, int16_t gy, int16_t gz, int16_t temp_q16)
++{
++    memset(st->regs, 0, sizeof(st->regs));
++    st->regs[0x75] = 0x68;
++    int16_t v;
++    v = ax; st->regs[0x3B] = v >> 8; st->regs[0x3C] = v & 0xFF;
++    v = ay; st->regs[0x3D] = v >> 8; st->regs[0x3E] = v & 0xFF;
++    v = az; st->regs[0x3F] = v >> 8; st->regs[0x40] = v & 0xFF;
++    v = temp_q16; st->regs[0x41] = v >> 8; st->regs[0x42] = v & 0xFF;
++    v = gx; st->regs[0x43] = v >> 8; st->regs[0x44] = v & 0xFF;
++    v = gy; st->regs[0x45] = v >> 8; st->regs[0x46] = v & 0xFF;
++    v = gz; st->regs[0x47] = v >> 8; st->regs[0x48] = v & 0xFF;
++    st->regs[0x6B] = 0x01;
++}
++
++typedef struct {
++    uint8_t regs[19];
++    uint8_t ptr;
++} Ds3231State;
++
++static int ds_write(void *opaque, const uint8_t *buf, int len)
++{
++    Ds3231State *st = opaque;
++    if (len >= 1) {
++        st->ptr = buf[0] % sizeof(st->regs);
++    }
++    for (int i = 1; i < len; i++) {
++        st->regs[st->ptr] = buf[i];
++        st->ptr = (st->ptr + 1) % sizeof(st->regs);
++    }
++    return 0;
++}
++
++static int ds_read(void *opaque, uint8_t *buf, int len)
++{
++    Ds3231State *st = opaque;
++    for (int i = 0; i < len; i++) {
++        buf[i] = st->regs[st->ptr];
++        st->ptr = (st->ptr + 1) % sizeof(st->regs);
++    }
++    return len;
++}
++
++static const struct EspplayI2cSlaveOps ds_ops = { ds_read, ds_write, NULL };
++
++static void ds3231_init(Ds3231State *st, int y, int mo, int d, int h, int mi, int s)
++{
++    memset(st->regs, 0, sizeof(st->regs));
++    st->regs[0] = ((s / 10) << 4) | (s % 10);
++    st->regs[1] = ((mi / 10) << 4) | (mi % 10);
++    st->regs[2] = ((h / 10) << 4) | (h % 10);
++    st->regs[3] = 1;
++    st->regs[4] = ((d / 10) << 4) | (d % 10);
++    st->regs[5] = ((mo / 10) << 4) | (mo % 10);
++    st->regs[6] = ((((y - 2000) / 10) << 4) | ((y - 2000) % 10));
++    st->regs[0x11] = 0x19; /* temp hi: 25 C */
++    st->regs[0x12] = 0x00;
++}
++
++typedef struct {
++    uint8_t bus, addr;
++    uint8_t fb[8][128];
++    uint8_t col, page;
++    bool active;
++} Ssd1306State;
++
++static Ssd1306State ssd1306;
++
++static int ssd_write(void *opaque, const uint8_t *buf, int len)
++{
++    Ssd1306State *st = opaque;
++    if (len < 1) {
++        return 0;
++    }
++    if (buf[0] == 0x00) {
++        for (int i = 1; i < len; i++) {
++            uint8_t c = buf[i];
++            if (c == 0x21 && i + 2 < len) {
++                st->col = buf[i + 1] & 0x7F;
++                i += 2;
++            } else if (c == 0x22 && i + 2 < len) {
++                st->page = buf[i + 1] & 0x07;
++                i += 2;
++            } else if ((c & 0xF8) == 0xB0) {
++                st->page = c & 0x07;
++            }
++        }
++    } else if (buf[0] == 0x40) {
++        for (int i = 1; i < len; i++) {
++            st->fb[st->page][st->col] = buf[i];
++            st->col = (st->col + 1) & 0x7F;
++        }
++        uint8_t msg[4] = { st->bus, st->addr, st->page, st->col };
++        espplay_send_display_frame(msg, &st->fb[0][0], 8 * 128);
++    }
++    return 0;
++}
++
++static int ssd_read(void *opaque, uint8_t *buf, int len)
++{
++    memset(buf, 0, len);
++    return len;
++}
++
++static const struct EspplayI2cSlaveOps ssd_ops = { ssd_read, ssd_write, NULL };
++
++typedef struct {
++    int nibble;
++    uint8_t lines[2][16];
++    int col, row;
++    uint8_t bus, addr;
++    bool active;
++} Lcd1602State;
++
++static Lcd1602State lcd1602;
++
++static int lcd_write(void *opaque, const uint8_t *buf, int len)
++{
++    Lcd1602State *st = opaque;
++    for (int i = 0; i < len; i++) {
++        uint8_t v = buf[i];
++        if (v & 0x04) {
++            continue;
++        }
++        if (st->nibble == 0) {
++            st->nibble = (v >> 4) & 0x0F;
++            st->nibble |= ((v & 0x01) ? 0x100 : 0);
++        } else {
++            int rs = st->nibble >> 8;
++            uint8_t byte = ((st->nibble & 0xF) << 4) | ((v >> 4) & 0x0F);
++            st->nibble = 0;
++            if (rs) {
++                if (byte == '\n') {
++                    st->row ^= 1;
++                    st->col = 0;
++                } else if (st->col < 16) {
++                    st->lines[st->row][st->col++] = byte;
++                }
++                uint8_t msg[6] = { st->bus, st->addr, (uint8_t)st->row,
++                                   (uint8_t)st->col, 0, 0 };
++                espplay_send_lcd_frame(msg, &st->lines[0][0], 32);
++            } else {
++                if (byte == 0x01) {
++                    memset(st->lines, ' ', sizeof(st->lines));
++                    st->row = st->col = 0;
++                } else if (byte == 0x02) {
++                    st->row = st->col = 0;
++                } else if ((byte & 0xFC) == 0x80) {
++                    int off = byte & 0x3F;
++                    st->row = off >= 0x40 ? 1 : 0;
++                    st->col = off & 0x3F;
++                    if (st->col > 15) {
++                        st->col = 15;
++                    }
++                }
++            }
++        }
++    }
++    return 0;
++}
++
++static int lcd_read(void *opaque, uint8_t *buf, int len)
++{
++    memset(buf, 0xFF, len);
++    return len;
++}
++
++static const struct EspplayI2cSlaveOps lcd_ops = { lcd_read, lcd_write, NULL };
++
++/* ------------------------------------------------------- sensor config */
++
++typedef struct {
++    int kind;
++    int bus, addr;
++    int p1, p2;
++} SensorCfg;
++
++static SensorCfg sensor_cfgs[16];
++
++void espplay_sensor_cfg(const uint8_t *p, uint32_t len)
++{
++    if (len < 4) {
++        return;
++    }
++    int kind = p[0], bus = p[1], addr = p[2];
++    int idx = -1;
++    for (int i = 0; i < 16; i++) {
++        if (sensor_cfgs[i].kind == kind && sensor_cfgs[i].bus == bus &&
++            sensor_cfgs[i].addr == addr) {
++            idx = i;
++            break;
++        }
++        if (idx < 0 && sensor_cfgs[i].kind == 0) {
++            idx = i;
++        }
++    }
++    if (idx < 0) {
++        return;
++    }
++    SensorCfg *c = &sensor_cfgs[idx];
++    c->kind = kind;
++    c->bus = bus;
++    c->addr = addr;
++    const uint8_t *pl = p + 3;
++    uint32_t plen = len - 3;
++
++    switch (kind) {
++    case ESPPLAY_SENSOR_BME280: {
++        static Bme280State st;
++        float t = 25.0f, h = 50.0f, pr = 101325.0f;
++        if (plen >= 12) {
++            memcpy(&t, pl, 4);
++            memcpy(&h, pl + 4, 4);
++            memcpy(&pr, pl + 8, 4);
++        }
++        bme280_init(&st, t, h, pr);
++        espplay_i2c_register_slave(bus, addr, &bme280_ops, &st);
++        break;
++    }
++    case ESPPLAY_SENSOR_MPU6050: {
++        static Mpu6050State st;
++        int16_t vals[7] = { 0, 0, 16384, 0, 0, 0, 25 * 256 };
++        if (plen >= 14) {
++            memcpy(vals, pl, 14);
++        }
++        mpu6050_init(&st, vals[0], vals[1], vals[2], vals[3], vals[4],
++                     vals[5], vals[6]);
++        espplay_i2c_register_slave(bus, addr, &mpu_ops, &st);
++        break;
++    }
++    case ESPPLAY_SENSOR_DS3231: {
++        static Ds3231State st;
++        int y = 2026, mo = 1, d = 1, h = 12, mi = 0, s = 0;
++        if (plen >= 12) {
++            memcpy(&y, pl, 4);
++            memcpy(&mo, pl + 4, 4);
++            memcpy(&d, pl + 8, 4);
++        }
++        ds3231_init(&st, y, mo, d, h, mi, s);
++        espplay_i2c_register_slave(bus, addr, &ds_ops, &st);
++        break;
++    }
++    case ESPPLAY_SENSOR_SSD1306:
++        ssd1306.bus = bus;
++        ssd1306.addr = addr;
++        memset(ssd1306.fb, 0, sizeof(ssd1306.fb));
++        ssd1306.active = true;
++        espplay_i2c_register_slave(bus, addr, &ssd_ops, &ssd1306);
++        break;
++    case ESPPLAY_SENSOR_LCD1602:
++        lcd1602.bus = bus;
++        lcd1602.addr = addr;
++        memset(lcd1602.lines, ' ', sizeof(lcd1602.lines));
++        lcd1602.active = true;
++        espplay_i2c_register_slave(bus, addr, &lcd_ops, &lcd1602);
++        break;
++    default:
++        c->p1 = plen > 0 ? p[3] : 0;
++        c->p2 = plen > 1 ? p[4] : 0;
++        break;
++    }
++}
++
++void espplay_i2cdev_attach(int bus, int addr, int kind)
++{
++    uint8_t msg[4] = { (uint8_t)kind, (uint8_t)bus, (uint8_t)addr, 0 };
++    espplay_sensor_cfg(msg, 4);
++}
++
++void espplay_state_reset(void)
++{
++    memset(sensor_cfgs, 0, sizeof(sensor_cfgs));
++    for (int i = 0; i < 16; i++) {
++        i2c_slaves[i].used = false;
++    }
++    ssd1306.active = false;
++    lcd1602.active = false;
++}
++
++void espplay_uart_input(int uart, const uint8_t *data, int len)
++{
++    extern void esp32_uart_rx_feed(int uart, const uint8_t *data, int len);
++    esp32_uart_rx_feed(uart, data, len);
++}
++
++void espplay_send_display_frame(const uint8_t *meta, const uint8_t *fb, int len)
++{
++    EspplayBridgeState *s = espplay_bridge_get();
++    if (!s) {
++        return;
++    }
++    uint8_t *p = g_malloc(4 + len);
++    p[0] = meta[0];
++    p[1] = meta[1];
++    p[2] = meta[2];
++    p[3] = meta[3];
++    memcpy(p + 4, fb, len);
++    espplay_send_msg(s, ESPPLAY_MSG_DISPLAY_FB, p, 4 + len);
++    g_free(p);
++}
++
++void espplay_send_lcd_frame(const uint8_t *meta, const uint8_t *lines, int len)
++{
++    EspplayBridgeState *s = espplay_bridge_get();
++    if (!s) {
++        return;
++    }
++    uint8_t *p = g_malloc(4 + len);
++    memcpy(p, meta, 4);
++    memcpy(p + 4, lines, len);
++    espplay_send_msg(s, ESPPLAY_MSG_LCD_TEXT, p, 4 + len);
++    g_free(p);
++}
++
++/* ================================================================== */
++/* TFT (SPI LCD) model - ST7789 / ILI9341 command subset over SPI      */
++/*                                                                     */
++/* Bytes arrive from the esp32_spi controller transfer hook; the DC    */
++/* pin level (tracked via the GPIO out path) tells us whether a byte   */
++/* is a command (dc low) or data (dc high).  Frame updates are flushed  */
++/* as ESPPLAY_MSG_TFT_FRAME dirty rects on chip-select deassert.       */
++/* ================================================================== */
++
++#define TFT_PANEL_MAX 320
++
++typedef struct EspplayTft {
++    bool enabled;
++    int bus;
++    int dc_pin;
++    int dc_level;
++
++    /* command state machine */
++    bool in_cmd;
++    uint8_t cmd;
++    uint8_t params[8];
++    int param_need;
++    int param_got;
++
++    /* address window + stream cursor (raw panel addressing) */
++    uint16_t xs, xe, ys, ye;
++    uint16_t cx, cy;
++    uint8_t madctl, colmod;
++    bool pix_hi_pending;
++    uint8_t pix_hi;
++
++    uint16_t *fb;                   /* TFT_PANEL_MAX^2, big-endian bytes */
++
++    /* dirty rect since last flush (raw panel coords) */
++    int dx0, dy0, dx1, dy1;
++    bool dirty;
++} EspplayTft;
++
++static EspplayTft espplay_tft;
++
++static int tft_cmd_params(uint8_t c)
++{
++    switch (c) {
++    case 0x2A: /* CASET */
++    case 0x2B: /* RASET */
++        return 4;
++    case 0x2C: /* RAMWR */
++    case 0x2E: /* RAMRD */
++        return -1;                  /* open-ended stream */
++    case 0x26: /* GAMSET */
++    case 0x36: /* MADCTL */
++    case 0x3A: /* COLMOD */
++        return 1;
++    case 0x30: case 0x31: case 0x32: case 0x33: /* scroll */
++        return 6;
++    case 0x37: /* VSCSAD */
++        return 2;
++    default:
++        return 0;
++    }
++}
++
++void espplay_tft_configure(EspplayBridgeState *s)
++{
++    EspplayTft *t = &espplay_tft;
++    memset(t, 0, sizeof(*t));
++    if (!s || s->tft_bus < 0) {
++        return;
++    }
++    t->enabled = true;
++    t->bus = s->tft_bus;
++    t->dc_pin = s->tft_dc_pin;
++    t->dc_level = 0; /* GPIO outputs reset low; tracks via espplay_tft_gpio_update */
++    t->xs = t->ys = 0;
++    t->xe = t->ye = TFT_PANEL_MAX - 1;
++    t->cx = t->cy = 0;
++    t->madctl = 0;
++    t->colmod = 0x55;
++    t->fb = g_malloc0(TFT_PANEL_MAX * TFT_PANEL_MAX * 2);
++    espplay_log("espplay: TFT model on SPI bus %d (DC=GPIO%d, %ux%u)\n",
++                t->bus, t->dc_pin, s->tft_w, s->tft_h);
++}
++
++void espplay_tft_gpio_update(int pin, int level)
++{
++    EspplayTft *t = &espplay_tft;
++    if (t->enabled && pin == t->dc_pin) {
++        t->dc_level = level ? 1 : 0;
++    }
++}
++
++bool espplay_spi_slave_exists(int bus)
++{
++    return espplay_tft.enabled && espplay_tft.bus == bus;
++}
++
++void espplay_spi_slave_cs(int bus, int level)
++{
++    EspplayTft *t = &espplay_tft;
++    if (!espplay_spi_slave_exists(bus)) {
++        return;
++    }
++    if (level) {
++        /* deassert: flush whatever was drawn */
++        if (t->dirty) {
++            int x = t->dx0, y = t->dy0;
++            int w = t->dx1 - t->dx0 + 1;
++            int h = t->dy1 - t->dy0 + 1;
++            uint32_t nbytes = (uint32_t)w * h * 2;
++            uint8_t *p = g_malloc(16 + nbytes);
++            p[0] = x & 0xFF;  p[1] = x >> 8;
++            p[2] = y & 0xFF;  p[3] = y >> 8;
++            p[4] = w & 0xFF;  p[5] = w >> 8;
++            p[6] = h & 0xFF;  p[7] = h >> 8;
++            p[8] = t->madctl;
++            p[9] = t->colmod;
++            p[10] = nbytes & 0xFF;
++            p[11] = (nbytes >> 8) & 0xFF;
++            p[12] = (nbytes >> 16) & 0xFF;
++            p[13] = (nbytes >> 24) & 0xFF;
++            p[14] = p[15] = 0;
++            for (int row = 0; row < h; row++) {
++                const uint8_t *src = (const uint8_t *)t->fb +
++                    ((uint32_t)(y + row) * TFT_PANEL_MAX + x) * 2;
++                memcpy(p + 16 + (uint32_t)row * w * 2, src, (uint32_t)w * 2);
++            }
++            espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_TFT_FRAME,
++                             p, 16 + nbytes);
++            g_free(p);
++            t->dirty = false;
++        }
++    }
++}
++
++static void tft_push_pixel(EspplayTft *t, uint16_t color)
++{
++    uint32_t x = t->cx, y = t->cy;
++    if (x >= TFT_PANEL_MAX || y >= TFT_PANEL_MAX) {
++        return;
++    }
++    uint8_t *dst = (uint8_t *)t->fb + ((y * TFT_PANEL_MAX + x) * 2);
++    dst[0] = color >> 8;
++    dst[1] = color & 0xFF;
++    if (!t->dirty) {
++        t->dx0 = t->dx1 = x;
++        t->dy0 = t->dy1 = y;
++        t->dirty = true;
++    } else {
++        if ((int)x < t->dx0) t->dx0 = x;
++        if ((int)x > t->dx1) t->dx1 = x;
++        if ((int)y < t->dy0) t->dy0 = y;
++        if ((int)y > t->dy1) t->dy1 = y;
++    }
++    /* auto-increment across the window: x fastest, then y */
++    if (++t->cx > t->xe) {
++        t->cx = t->xs;
++        if (++t->cy > t->ye) {
++            t->cy = t->ys;
++        }
++    }
++}
++
++void espplay_spi_slave_xfer(int bus, uint8_t byte)
++{
++    EspplayTft *t = &espplay_tft;
++    if (!espplay_spi_slave_exists(bus)) {
++        return;
++    }
++    if (!t->dc_level) {
++        /* command byte */
++        t->cmd = byte;
++        t->param_got = 0;
++        t->param_need = tft_cmd_params(byte);
++        t->pix_hi_pending = false;
++        if (byte == 0x01) {         /* SWRESET */
++            t->xs = t->ys = 0;
++            t->xe = t->ye = TFT_PANEL_MAX - 1;
++            t->cx = t->cy = 0;
++            t->madctl = 0;
++            t->colmod = 0x55;
++        }
++        return;
++    }
++    /* data byte */
++    if (t->param_need < 0) {
++        /* open stream: RAMWR pixel data */
++        if (t->cmd == 0x2C) {
++            if (!t->pix_hi_pending) {
++                t->pix_hi = byte;
++                t->pix_hi_pending = true;
++            } else {
++                t->pix_hi_pending = false;
++                tft_push_pixel(t, ((uint16_t)t->pix_hi << 8) | byte);
++            }
++        }
++        return;
++    }
++    if (t->param_got < t->param_need && t->param_got < 8) {
++        t->params[t->param_got++] = byte;
++    }
++    if (t->param_got == t->param_need) {
++        switch (t->cmd) {
++        case 0x2A:
++            t->xs = ((uint16_t)t->params[0] << 8) | t->params[1];
++            t->xe = ((uint16_t)t->params[2] << 8) | t->params[3];
++            if (t->xs >= TFT_PANEL_MAX) t->xs = TFT_PANEL_MAX - 1;
++            if (t->xe >= TFT_PANEL_MAX) t->xe = TFT_PANEL_MAX - 1;
++            t->cx = t->xs;
++            break;
++        case 0x2B:
++            t->ys = ((uint16_t)t->params[0] << 8) | t->params[1];
++            t->ye = ((uint16_t)t->params[2] << 8) | t->params[3];
++            if (t->ys >= TFT_PANEL_MAX) t->ys = TFT_PANEL_MAX - 1;
++            if (t->ye >= TFT_PANEL_MAX) t->ye = TFT_PANEL_MAX - 1;
++            t->cy = t->ys;
++            break;
++        case 0x36:
++            t->madctl = t->params[0];
++            break;
++        case 0x3A:
++            t->colmod = t->params[0];
++            break;
++        default:
++            break;
++        }
++    }
++}
++
++/* Minimal XPT2046: 12-bit conversion data and active-low pen IRQ.  Commands
++ * are pipelined, as in XPT2046_Touchscreen's transfer16(0xC1) sequence. */
++typedef struct EspplayTouch {
++    bool enabled, selected, down;
++    int bus, cs_pin, irq_pin, pending;
++    uint16_t x, y, result;
++} EspplayTouch;
++static EspplayTouch touch;
++
++void espplay_touch_configure(EspplayBridgeState *s)
++{
++    memset(&touch, 0, sizeof(touch));
++    if (!s || s->touch_bus < 0 || s->touch_irq_pin < 0 || s->touch_irq_pin >= 40) return;
++    touch.enabled = true;
++    touch.bus = s->touch_bus;
++    touch.cs_pin = s->touch_cs_pin;
++    touch.irq_pin = s->touch_irq_pin;
++    espplay_touch_input(s, false, 0, 0);
++}
++
++void espplay_touch_gpio_update(int pin, int level)
++{
++    if (touch.enabled && pin == touch.cs_pin) {
++        touch.selected = !level;
++        if (level) touch.pending = 0;
++    }
++}
++
++void espplay_touch_input(EspplayBridgeState *s, bool down, uint16_t x, uint16_t y)
++{
++    if (!touch.enabled || !s) return;
++    touch.down = down;
++    touch.x = MIN(x, 4095);
++    touch.y = MIN(y, 4095);
++    uint64_t bit = UINT64_C(1) << touch.irq_pin;
++    s->gpio_input_mask |= bit;
++    if (down) s->gpio_input_val &= ~bit;
++    else s->gpio_input_val |= bit;
++    espplay_gpio_input_changed(s, touch.irq_pin);
++}
++
++bool espplay_touch_xfer(int bus, uint8_t tx, uint8_t *rx)
++{
++    if (!touch.enabled || !touch.selected || bus != touch.bus) return false;
++    uint8_t reply = 0;
++    if (touch.pending == 2) reply = touch.result >> 8;
++    else if (touch.pending == 1) reply = touch.result & 0xff;
++    if (touch.pending) touch.pending--;
++    if (tx & 0x80) {
++        uint16_t value = 0;
++        switch ((tx >> 4) & 7) {
++        case 1: value = touch.x; break;
++        case 5: value = touch.y; break;
++        case 3: value = touch.down ? 1500 : 0; break;    /* Z1 */
++        case 4: value = touch.down ? 2500 : 4095; break; /* Z2 */
++        }
++        touch.result = value << 3;
++        touch.pending = 2;
++    }
++    *rx = reply;
++    return true;
++}
+diff --git a/hw/misc/espplay_hooks.c b/hw/misc/espplay_hooks.c
+new file mode 100644
+index 0000000000..7d11465255
+--- /dev/null
++++ b/hw/misc/espplay_hooks.c
+@@ -0,0 +1,460 @@
++/*
++ * ESP32 Playground - firmware function hook & call-in framework
++ *
++ * Intercepts firmware functions via CPU breakpoints at ELF symbol
++ * addresses, and calls into firmware functions with synthetic ABI frames
++ * (Xtensa windowed call8 / RISC-V a0-a5).
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "hw/misc/espplay_internal.h"
++#include "exec/breakpoint.h"
++#include "sysemu/runstate.h"
++
++#if defined(TARGET_XTENSA)
++#include "target/xtensa/cpu.h"
++#elif defined(TARGET_RISCV)
++#include "target/riscv/cpu.h"
++#include "target/riscv/cpu_bits.h"
++#endif
++
++/* ------------------------------------------------------------------ ELF */
++
++typedef struct {
++    char name[64];
++    uint32_t value;
++} EspplaySym;
++
++static EspplaySym *espplay_syms;
++static int espplay_sym_count;
++
++static uint16_t elf16(const uint8_t *p, bool le)
++{
++    return le ? p[0] | (p[1] << 8) : p[1] | (p[0] << 8);
++}
++static uint32_t elf32w(const uint8_t *p, bool le)
++{
++    return le ? p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)
++              : p[3] | (p[2] << 8) | (p[1] << 16) | (p[0] << 24);
++}
++
++static void espplay_elf_load(const char *path)
++{
++    FILE *f = fopen(path, "rb");
++    if (!f) {
++        error_report("espplay: cannot open elf %s", path);
++        return;
++    }
++    fseek(f, 0, SEEK_END);
++    long sz = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    uint8_t *buf = g_malloc(sz);
++    if (fread(buf, 1, sz, f) != (size_t)sz) {
++        fclose(f);
++        g_free(buf);
++        return;
++    }
++    fclose(f);
++    if (sz < 52 || buf[0] != 0x7F || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
++        g_free(buf);
++        return;
++    }
++    bool le = buf[5] != 2;
++    uint32_t shoff = elf32w(buf + 32, le);
++    uint16_t shentsize = elf16(buf + 46, le);
++    uint16_t shnum = elf16(buf + 48, le);
++    if (shoff == 0 || shnum == 0 || shoff + (long)shnum * shentsize > sz) {
++        g_free(buf);
++        return;
++    }
++    for (int i = 0; i < shnum; i++) {
++        const uint8_t *sh = buf + shoff + (long)i * shentsize;
++        if (elf32w(sh + 4, le) != 2 /* SHT_SYMTAB */) {
++            continue;
++        }
++        uint32_t off = elf32w(sh + 16, le);
++        uint32_t size = elf32w(sh + 20, le);
++        uint32_t link = elf32w(sh + 24, le);
++        uint32_t entsize = elf32w(sh + 36, le) ?: 16;
++        const uint8_t *strsh = buf + shoff + (long)link * shentsize;
++        uint32_t stroff = elf32w(strsh + 16, le);
++        uint32_t strsz = elf32w(strsh + 20, le);
++        int n = size / entsize;
++        espplay_syms = g_malloc(sizeof(EspplaySym) * (n > 0 ? n : 1));
++        espplay_sym_count = 0;
++        for (int k = 0; k < n; k++) {
++            const uint8_t *sym = buf + off + (long)k * entsize;
++            uint32_t nameoff = elf32w(sym, le);
++            uint32_t value = elf32w(sym + 4, le);
++            if (nameoff >= strsz || (sym[12] >> 4) == 0 /* STB_LOCAL */) {
++                continue;
++            }
++            const char *name = (const char *)(buf + stroff + nameoff);
++            if (!name[0] || strlen(name) >= sizeof(espplay_syms[0].name)) {
++                continue;
++            }
++            g_strlcpy(espplay_syms[espplay_sym_count].name, name,
++                      sizeof(espplay_syms[0].name));
++            espplay_syms[espplay_sym_count].value = value;
++            espplay_sym_count++;
++        }
++        break;
++    }
++    g_free(buf);
++    espplay_log("elf symbols loaded: %d", espplay_sym_count);
++}
++
++bool espplay_sym_lookup(const char *name, uint32_t *addr)
++{
++    for (int i = 0; i < espplay_sym_count; i++) {
++        if (strcmp(espplay_syms[i].name, name) == 0) {
++            *addr = espplay_syms[i].value;
++            return true;
++        }
++    }
++    return false;
++}
++
++/* ------------------------------------------------- target register API */
++
++uint32_t espplay_get_pc(CPUState *cpu)
++{
++#if defined(TARGET_XTENSA) || defined(TARGET_RISCV)
++    return ((CPUArchState *)cpu_env(cpu))->pc;
++#else
++    return 0;
++#endif
++}
++
++void espplay_set_pc(CPUState *cpu, uint32_t pc)
++{
++#if defined(TARGET_XTENSA) || defined(TARGET_RISCV)
++    ((CPUArchState *)cpu_env(cpu))->pc = pc;
++#endif
++}
++
++uint32_t espplay_get_arg(CPUState *cpu, int idx)
++{
++#if defined(TARGET_XTENSA)
++    return ((CPUXtensaState *)cpu_env(cpu))->regs[10 + idx];
++#elif defined(TARGET_RISCV)
++    return ((CPURISCVState *)cpu_env(cpu))->gpr[10 + idx];
++#else
++    return 0;
++#endif
++}
++
++uint32_t espplay_get_ra(CPUState *cpu)
++{
++#if defined(TARGET_XTENSA)
++    CPUXtensaState *env = cpu_env(cpu);
++    uint32_t callinc = (env->sregs[PS] & PS_CALLINC) >> PS_CALLINC_SHIFT;
++    /* call8 writes RA to regs[callinc<<2] as {callinc[1:0], ra[29:0]};
++     * restore the top two address bits from the current PC (qcall ABI). */
++    uint32_t ra = env->regs[(callinc << 2) & 15];
++    return (env->pc & 0xC0000000u) | (ra & 0x3FFFFFFFu);
++#elif defined(TARGET_RISCV)
++    return ((CPURISCVState *)cpu_env(cpu))->gpr[1];
++#else
++    return 0;
++#endif
++}
++
++void espplay_set_ret(CPUState *cpu, uint32_t v0, uint32_t v1)
++{
++#if defined(TARGET_XTENSA)
++    CPUXtensaState *env = cpu_env(cpu);
++    env->regs[10] = v0;
++    env->regs[11] = v1;
++#elif defined(TARGET_RISCV)
++    CPURISCVState *env = cpu_env(cpu);
++    env->gpr[10] = v0;
++    env->gpr[11] = v1;
++#endif
++}
++
++/* --------------------------------------------------------------- qcall */
++
++static CPUState *espplay_qcall_cpu;
++static uint32_t espplay_cave_addr;
++
++static struct {
++    bool active;
++    bool pending;           /* setup scheduled, frame not yet committed */
++    bool queued;            /* one follow-up request staged while busy */
++    uint32_t q_func;
++    uint32_t q_args[6];
++    int q_nargs;
++    void (*q_done)(uint32_t, uint32_t, void *);
++    void *q_ctx;
++    uint32_t func;
++    uint32_t args[6];
++    int nargs;
++    void (*done)(uint32_t, uint32_t, void *);
++    void *ctx;
++#if defined(TARGET_XTENSA)
++    uint32_t pc;
++    uint32_t regs[16];
++    uint32_t phys_regs[256];
++    uint32_t window_base;
++    uint32_t window_start;
++    uint32_t ps;
++    uint32_t windowbase_next;
++#elif defined(TARGET_RISCV)
++    uint32_t pc;
++    uint32_t gpr[32];
++    uint64_t mstatus;
++#endif
++} qcall;
++
++bool espplay_qcall_active(void)
++{
++    return qcall.active;
++}
++
++void espplay_qcall_setup_on_cpu(CPUState *cpu, run_on_cpu_data data);
++
++static void espplay_setup_frame(CPUState *cpu)
++{
++#if defined(TARGET_XTENSA)
++    CPUXtensaState *env = cpu_env(cpu);
++    if (!qcall.active) {
++        qcall.active = true;
++        qcall.pc = env->pc;
++        memcpy(qcall.regs, env->regs, sizeof(qcall.regs));
++        memcpy(qcall.phys_regs, env->phys_regs, sizeof(qcall.phys_regs));
++        qcall.window_base = env->sregs[WINDOW_BASE];
++        qcall.window_start = env->sregs[WINDOW_START];
++        qcall.ps = env->sregs[PS];
++        qcall.windowbase_next = env->windowbase_next;
++    }
++    /* apply any pending lazy window rotation first */
++    xtensa_sync_phys_from_window(env);
++    env->sregs[WINDOW_BASE] = env->windowbase_next &
++        (env->config->nareg / 4 - 1);
++    xtensa_sync_window_from_phys(env);
++
++    /* call8 frame: RA -> a8 (= callee a0 after ENTRY rotation),
++     * args -> a10..a15 (= callee a2..a7) */
++    env->regs[8] = (2u << 30) | (espplay_cave_addr & 0x3FFFFFFFu);
++    for (int i = 0; i < 6; i++) {
++        env->regs[10 + i] = i < qcall.nargs ? qcall.args[i] : 0;
++    }
++    /* PS_CALLINC lives in bits 16-17 (0x30000); the OWB field is 8-11. */
++    env->sregs[PS] = (env->sregs[PS] & ~0x30000u) | 0x20000u; /* CALLINC=2 */
++    env->sregs[PS] = (env->sregs[PS] & ~0xFu) | 15u;          /* INTLEVEL */
++    /* Single-base-bit windowstart for the committed base: guarantees the
++     * callee ENTRY rotation lands on a legal window. */
++    env->sregs[WINDOW_START] =
++        1u << (env->sregs[WINDOW_BASE] & (env->config->nareg / 4 - 1));
++    env->windowbase_next = env->sregs[WINDOW_BASE];
++    env->pc = qcall.func;
++#elif defined(TARGET_RISCV)
++    CPURISCVState *env = cpu_env(cpu);
++    if (!qcall.active) {
++        qcall.active = true;
++        qcall.pc = env->pc;
++        memcpy(qcall.gpr, env->gpr, sizeof(qcall.gpr));
++        qcall.mstatus = env->mstatus;
++    }
++    for (int i = 0; i < 6; i++) {
++        env->gpr[10 + i] = i < qcall.nargs ? qcall.args[i] : 0;
++    }
++    env->gpr[1] = espplay_cave_addr; /* ra */
++    env->mstatus &= ~MSTATUS_MIE;    /* no interrupts inside injected call */
++    env->pc = qcall.func;
++#endif
++}
++
++static void espplay_finish_qcall(CPUState *cpu)
++{
++    uint32_t r0 = 0, r1 = 0;
++#if defined(TARGET_XTENSA)
++    CPUXtensaState *env = cpu_env(cpu);
++    r0 = env->regs[10];
++    r1 = env->regs[11];
++    env->pc = qcall.pc;
++    memcpy(env->regs, qcall.regs, sizeof(qcall.regs));
++    memcpy(env->phys_regs, qcall.phys_regs, sizeof(qcall.phys_regs));
++    env->sregs[WINDOW_BASE] = qcall.window_base;
++    env->sregs[WINDOW_START] = qcall.window_start;
++    env->sregs[PS] = qcall.ps;
++    env->windowbase_next = qcall.windowbase_next;
++#elif defined(TARGET_RISCV)
++    CPURISCVState *env = cpu_env(cpu);
++    r0 = env->gpr[10];
++    r1 = env->gpr[11];
++    env->pc = qcall.pc;
++    memcpy(env->gpr, qcall.gpr, sizeof(qcall.gpr));
++    env->mstatus = qcall.mstatus;
++#endif
++    void (*done)(uint32_t, uint32_t, void *) = qcall.done;
++    void *ctx = qcall.ctx;
++    qcall.active = false;
++    qcall.done = NULL;
++    if (done) {
++        done(r0, r1, ctx);
++    }
++    /* Promote a follow-up request staged while we were busy (re-requests
++     * from done() above start fresh; they never collide with this one). */
++    if (qcall.queued) {
++        qcall.queued = false;
++        qcall.func = qcall.q_func;
++        qcall.nargs = qcall.q_nargs;
++        memcpy(qcall.args, qcall.q_args, sizeof(qcall.args));
++        qcall.done = qcall.q_done;
++        qcall.ctx = qcall.q_ctx;
++        qcall.pending = true;
++        async_run_on_cpu(espplay_qcall_cpu, espplay_qcall_setup_on_cpu,
++                         RUN_ON_CPU_NULL);
++    }
++    /* Anything queued during the call may be waiting on qcall_active. */
++    espplay_wifi_ev_pump();
++}
++
++void espplay_qcall_setup_on_cpu(CPUState *cpu, run_on_cpu_data data)
++{
++    /* Exactly one setup per request: a stale async_run_on_cpu delivery (or
++     * a second request racing in) must not re-commit the frame while the
++     * injected call is in flight. */
++    if (!qcall.pending || qcall.active) {
++        return;
++    }
++    qcall.pending = false;
++    espplay_setup_frame(cpu);
++    /* No cpu_loop_exit here: run_on_cpu work runs from rr_wait_io_event,
++     * outside cpu_exec's setjmp scope (stale jmp_env). The next cpu_exec
++     * picks the staged env->pc up naturally. */
++}
++
++void espplay_qcall_request(uint32_t func, const uint32_t *args, int nargs,
++                           void (*done)(uint32_t, uint32_t, void *), void *ctx)
++{
++    if (!espplay_qcall_cpu || !espplay_cave_addr || !func) {
++        if (done) {
++            done(0, 0, ctx);
++        }
++        return;
++    }
++    if (qcall.active || qcall.pending) {
++        if (qcall.queued) {
++            espplay_log("qcall busy, dropping request to 0x%x", func);
++            if (done) {
++                done(0, 0, ctx);
++            }
++            return;
++        }
++        qcall.queued = true;
++        qcall.q_func = func;
++        qcall.q_nargs = nargs > 6 ? 6 : nargs;
++        for (int i = 0; i < qcall.q_nargs; i++) {
++            qcall.q_args[i] = args[i];
++        }
++        qcall.q_done = done;
++        qcall.q_ctx = ctx;
++        return;
++    }
++    qcall.func = func;
++    qcall.nargs = nargs > 6 ? 6 : nargs;
++    for (int i = 0; i < qcall.nargs; i++) {
++        qcall.args[i] = args[i];
++    }
++    qcall.done = done;
++    qcall.ctx = ctx;
++    qcall.pending = true;
++    async_run_on_cpu(espplay_qcall_cpu, espplay_qcall_setup_on_cpu,
++                     RUN_ON_CPU_NULL);
++}
++
++/* --------------------------------------------------- debug bp dispatch */
++
++bool espplay_debug_check(CPUState *cpu)
++{
++    if (cpu != espplay_qcall_cpu) {
++        return false;
++    }
++    uint32_t pc = espplay_get_pc(cpu);
++
++    if (qcall.active && pc == espplay_cave_addr) {
++        espplay_finish_qcall(cpu);
++        cpu_loop_exit(cpu);
++        return true;
++    }
++    for (int i = 0; i < NUM_ESPPLAY_HOOKS; i++) {
++        if (espplay_hooks[i].armed && espplay_hooks[i].addr == pc) {
++            bool handled = espplay_hooks[i].fn(cpu, pc, espplay_hooks[i].symbol);
++            if (handled) {
++                uint32_t ra = espplay_get_ra(cpu);
++#if defined(TARGET_XTENSA)
++                CPUXtensaState *env = cpu_env(cpu);
++                /* Cancel the pending call-window rotation and clear
++                 * CALLINC: the callee never ran, so the caller continues
++                 * at its post-call8 PC with its own frame intact. */
++                env->windowbase_next = env->sregs[WINDOW_BASE];
++                env->sregs[PS] &= ~PS_CALLINC;
++#endif
++                espplay_set_pc(cpu, ra);
++                cpu_loop_exit(cpu);
++                return true;
++            }
++            return false;
++        }
++    }
++    return false;
++}
++
++/* ------------------------------------------------------- initialization */
++
++void espplay_hooks_init(EspplayBridgeState *s)
++{
++    espplay_qcall_cpu = qemu_get_cpu(0);
++    espplay_cave_addr = s->cave_addr;
++    if (!s->elf_path) {
++        espplay_log("no elf: firmware hooks disabled");
++        /* Temporary simulation shim: arm the WiFi init bypass without an ELF.
++         * Marauder release firmware has no ELF symbols; the address below is
++         * esp_wifi_init_internal in the v1.21.0 CYD image. Hooking it makes
++         * esp_wifi_init return ESP_OK so the guest can proceed past Bluetooth/
++         * WiFi controller init. This is a simulation shim, not release firmware. */
++        for (int i = 0; i < NUM_ESPPLAY_HOOKS; i++) {
++            if (strcmp(espplay_hooks[i].symbol, "esp_wifi_init_internal") == 0) {
++                espplay_hooks[i].addr = 0x4012e2e8u;
++                CPUState *cpu;
++                CPU_FOREACH(cpu) {
++                    CPUBreakpoint *bp = NULL;
++                    cpu_breakpoint_insert(cpu, espplay_hooks[i].addr, BP_GDB, &bp);
++                }
++                espplay_hooks[i].armed = true;
++                espplay_log("shim hook armed %s at 0x%x", espplay_hooks[i].symbol, espplay_hooks[i].addr);
++            }
++        }
++        return;
++    }
++    espplay_elf_load(s->elf_path);
++    if (!espplay_qcall_cpu) {
++        return;
++    }
++    for (int i = 0; i < NUM_ESPPLAY_HOOKS; i++) {
++        uint32_t addr;
++        if (espplay_sym_lookup(espplay_hooks[i].symbol, &addr) &&
++            !(addr & 1)) {
++            espplay_hooks[i].addr = addr;
++            CPUState *cpu;
++            CPU_FOREACH(cpu) {
++                CPUBreakpoint *bp = NULL;
++                cpu_breakpoint_insert(cpu, addr, BP_GDB, &bp);
++            }
++            espplay_hooks[i].armed = true;
++        }
++    }
++    CPUBreakpoint *bp = NULL;
++    cpu_breakpoint_insert(espplay_qcall_cpu, espplay_cave_addr, BP_GDB, &bp);
++    espplay_log("hooks armed, cave 0x%x", espplay_cave_addr);
++}
+diff --git a/hw/misc/espplay_internal.h b/hw/misc/espplay_internal.h
+new file mode 100644
+index 0000000000..1e636a405d
+--- /dev/null
++++ b/hw/misc/espplay_internal.h
+@@ -0,0 +1,76 @@
++/*
++ * ESP32 Playground - internal interfaces between bridge, hooks and models
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#ifndef HW_MISC_ESPPLAY_INTERNAL_H
++#define HW_MISC_ESPPLAY_INTERNAL_H
++
++#include "hw/misc/espplay_bridge.h"
++
++typedef bool (*EspplayHookFn)(CPUState *cpu, uint32_t pc, const char *symbol);
++
++typedef struct {
++    const char *symbol;
++    EspplayHookFn fn;
++    uint32_t addr;
++    bool armed;
++} EspplayHook;
++
++extern EspplayHook espplay_hooks[];
++extern const int espplay_hooks_count;
++#define NUM_ESPPLAY_HOOKS espplay_hooks_count
++
++/* espplay_hooks.c */
++void espplay_hooks_init(EspplayBridgeState *s);
++bool espplay_debug_check(CPUState *cpu);
++bool espplay_qcall_active(void);
++void espplay_qcall_request(uint32_t func, const uint32_t *args, int nargs,
++                           void (*done)(uint32_t, uint32_t, void *), void *ctx);
++bool espplay_sym_lookup(const char *name, uint32_t *addr);
++uint32_t espplay_get_pc(CPUState *cpu);
++void espplay_set_pc(CPUState *cpu, uint32_t pc);
++uint32_t espplay_get_arg(CPUState *cpu, int idx);
++uint32_t espplay_get_ra(CPUState *cpu);
++void espplay_set_ret(CPUState *cpu, uint32_t v0, uint32_t v1);
++
++/* handler entry points */
++bool espplay_hook_wifi_fn(CPUState *cpu, uint32_t pc, const char *symbol);
++bool espplay_hook_ble_fn(CPUState *cpu, uint32_t pc, const char *symbol);
++
++/* espplay_core.c */
++void espplay_sensor_cfg(const uint8_t *p, uint32_t len);
++void espplay_i2cdev_attach(int bus, int addr, int kind);
++void espplay_state_reset(void);
++void espplay_uart_input(int uart, const uint8_t *data, int len);
++void espplay_gpio_input_changed(EspplayBridgeState *s, int pin);
++void espplay_wifi_frame_rx(const uint8_t *buf, size_t size);
++void espplay_wifi_config_updated(EspplayBridgeState *s);
++void espplay_wifi_connect_result(int ok, int8_t rssi, int channel,
++                                 const uint8_t *bssid, int authmode);
++void espplay_wifi_sim_event(int type, int reason);
++void espplay_wifi_bridge_event(int ev, int reason);
++void espplay_wifi_ev_pump(void);
++void espplay_hci_down(const uint8_t *data, int len);
++void espplay_send_display_frame(const uint8_t *meta, const uint8_t *fb, int len);
++void espplay_send_lcd_frame(const uint8_t *meta, const uint8_t *lines, int len);
++
++/* I2C slave model registration (patched hw/i2c/esp32_i2c.c hooks these) */
++struct EspplayI2cSlaveOps {
++    int (*read)(void *opaque, uint8_t *buf, int len);
++    int (*write)(void *opaque, const uint8_t *buf, int len);
++    void (*stop)(void *opaque);
++};
++void espplay_i2c_register_slave(int bus, int addr,
++                                const struct EspplayI2cSlaveOps *ops,
++                                void *opaque);
++void espplay_i2c_unregister_slave(int bus, int addr);
++int espplay_i2c_slave_write(int bus, int addr, const uint8_t *buf, int len);
++int espplay_i2c_slave_read(int bus, int addr, uint8_t *buf, int len);
++bool espplay_i2c_slave_exists(int bus, int addr);
++
++#endif
+diff --git a/hw/misc/espplay_wifi.c b/hw/misc/espplay_wifi.c
+new file mode 100644
+index 0000000000..666321e3e1
+--- /dev/null
++++ b/hw/misc/espplay_wifi.c
+@@ -0,0 +1,598 @@
++/*
++ * ESP32 Playground - esp_wifi replacement hooks + frame path
++ *
++ * Implements the emulated WiFi MAC/PHY as an API-level shim: firmware calls
++ * to esp_wifi_* are intercepted at function entry (ELF symbol breakpoints)
++ * and served from the virtual router configuration maintained by the
++ * backend. 802.3 frames flow through QEMU user-mode networking (slirp).
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/misc/espplay_internal.h"
++#if defined(TARGET_XTENSA)
++#include "target/xtensa/cpu.h"
++#elif defined(TARGET_RISCV)
++#include "target/riscv/cpu.h"
++#endif
++
++#define WIFI_EVENT_STA_START      2
++#define WIFI_EVENT_STA_STOP       3
++#define WIFI_EVENT_STA_CONNECTED  4
++#define WIFI_EVENT_STA_DISCONNECTED 5
++#define WIFI_EVENT_AP_START       6
++#define WIFI_EVENT_AP_STOP        7
++#define WIFI_EVENT_SCAN_DONE      8
++
++#define ESP_OK 0
++
++static struct {
++    bool inited;
++    bool started;
++    int mode;
++    uint8_t sta_ssid[33];
++    uint8_t sta_pass[65];
++    bool sta_configured;
++    bool connecting;
++    bool connected;
++    int8_t rssi;
++    uint8_t channel;
++    uint8_t bssid[6];
++    int authmode;
++
++    struct {
++        uint8_t ssid[33];
++        uint8_t bssid[6];
++        int8_t rssi;
++        uint8_t auth;
++        uint8_t ch;
++    } aps[16];
++    int ap_count;
++
++    uint32_t rxcb;
++    uint32_t ev_base_wifi;
++    uint32_t ev_base_ip;
++    uint32_t p_event_post;
++
++    uint8_t mac[6];
++} W;
++
++static void wifi_mem_write(CPUState *cpu, uint32_t addr, const void *buf, int len)
++{
++    cpu_memory_rw_debug(cpu, addr, (uint8_t *)buf, len, true);
++}
++
++static void wifi_mem_read(CPUState *cpu, uint32_t addr, void *buf, int len)
++{
++    cpu_memory_rw_debug(cpu, addr, buf, len, false);
++}
++
++/* -------------------------------------------------------- event posting */
++/*
++ * Events are queued and delivered one at a time through esp_event_post via
++ * the qcall machinery. The payload (if any) is written just below the live
++ * stack pointer and passed by reference, exactly like the real event loop.
++ */
++
++typedef struct {
++    uint32_t base;
++    int32_t id;
++    uint8_t data[64];
++    uint32_t dlen;
++    uint32_t gptr;
++    int remaining;
++} EvPost;
++
++static GQueue ev_q = G_QUEUE_INIT;
++static bool ev_inflight;
++
++static uint32_t wifi_get_sp(CPUState *cpu)
++{
++#if defined(TARGET_XTENSA)
++    return ((CPUXtensaState *)cpu_env(cpu))->regs[1];
++#elif defined(TARGET_RISCV)
++    return ((CPURISCVState *)cpu_env(cpu))->gpr[2];
++#else
++    return 0;
++#endif
++}
++
++static void ev_pump(CPUState *cpu);
++
++static void ev_post_done(uint32_t r0, uint32_t r1, void *ctx)
++{
++    EvPost *ev = ctx;
++    if (ev->remaining > 0 && W.p_event_post) {
++        uint32_t args[5] = { ev->base, (uint32_t)ev->id,
++                             ev->dlen ? ev->gptr : 0, ev->dlen, 0 };
++        ev->remaining--;
++        espplay_qcall_request(W.p_event_post, args, 5, ev_post_done, ev);
++        return;
++    }
++    g_free(ev);
++    ev_inflight = false;
++    ev_pump(qemu_get_cpu(0));
++}
++
++static void ev_pump(CPUState *cpu)
++{
++    if (ev_inflight || espplay_qcall_active() || !W.p_event_post ||
++        g_queue_is_empty(&ev_q)) {
++        return;
++    }
++    if (!cpu) {
++        cpu = qemu_get_cpu(0);
++        if (!cpu) {
++            return;
++        }
++    }
++    EvPost *ev = g_queue_pop_head(&ev_q);
++    if (ev->dlen) {
++        uint32_t sp = wifi_get_sp(cpu);
++        ev->gptr = (sp - ev->dlen - 64) & ~3u;
++        wifi_mem_write(cpu, ev->gptr, ev->data, ev->dlen);
++    }
++    ev_inflight = true;
++    ev->remaining = 1;
++    uint32_t args[5] = { ev->base, (uint32_t)ev->id,
++                         ev->dlen ? ev->gptr : 0, ev->dlen, 0 };
++    espplay_qcall_request(W.p_event_post, args, 5, ev_post_done, ev);
++}
++
++void espplay_wifi_ev_pump(void)
++{
++    ev_pump(qemu_get_cpu(0));
++}
++
++static void wifi_post_event_ex(uint32_t base, int32_t id,
++                               const void *data, uint32_t dlen)
++{
++    if (!W.p_event_post || !base) {
++        return;
++    }
++    EvPost *ev = g_malloc0(sizeof(*ev));
++    ev->base = base;
++    ev->id = id;
++    if (data && dlen && dlen <= sizeof(ev->data)) {
++        memcpy(ev->data, data, dlen);
++        ev->dlen = dlen;
++    }
++    g_queue_push_tail(&ev_q, ev);
++    ev_pump(qemu_get_cpu(0));
++}
++
++static void wifi_post_event(uint32_t base, int32_t id)
++{
++    wifi_post_event_ex(base, id, NULL, 0);
++}
++
++/* ip_event_got_ip_t (IDF 4.4): ip_info{ip,netmask,gw}, esp_netif*, changed */
++static void wifi_post_got_ip(void)
++{
++    uint8_t payload[20] = { 0 };
++    /* The backend only reports GOT_IP once the STA lease exists, so the
++     * payload always carries the user-net address (10.0.2.15/24, gw .2). */
++    uint32_t ip = 0x0F02000A;    /* 10.0.2.15      */
++    uint32_t mask = 0x00FFFFFF;  /* 255.255.255.0  */
++    uint32_t gw = 0x0202000A;    /* 10.0.2.2       */
++    memcpy(payload + 0, &ip, 4);
++    memcpy(payload + 4, &mask, 4);
++    memcpy(payload + 8, &gw, 4);
++    payload[16] = 1; /* ip_changed */
++    wifi_post_event_ex(W.ev_base_ip, 0 /* IP_EVENT_STA_GOT_IP */,
++                       payload, sizeof(payload));
++}
++
++/* Bridge WIFI_EVENT (0x0d): u8 event, u8 reason (backend WIFI_EVENTS ids). */
++void espplay_wifi_bridge_event(int ev, int reason)
++{
++    switch (ev) {
++    case 2: /* STA_START */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_START);
++        break;
++    case 3: /* STA_STOP */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_STOP);
++        break;
++    case 4: /* STA_CONNECTED */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_CONNECTED);
++        break;
++    case 5: /* STA_DISCONNECTED */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_DISCONNECTED);
++        break;
++    case 6: /* AP_START */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_AP_START);
++        break;
++    case 7: /* AP_STOP */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_AP_STOP);
++        break;
++    case 8: /* SCAN_DONE */
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_SCAN_DONE);
++        break;
++    case 9: /* GOT_IP */
++        wifi_post_got_ip();
++        break;
++    default:
++        break;
++    }
++}
++
++/* ------------------------------------------------------- config (JSON) */
++
++static void json_get_str(const char *json, const char *key, char *out, int outsz)
++{
++    char pat[64];
++    snprintf(pat, sizeof(pat), "\"%s\"", key);
++    const char *p = strstr(json, pat);
++    if (!p) {
++        return;
++    }
++    p = strchr(p + strlen(pat), ':');
++    if (!p) {
++        return;
++    }
++    p = strchr(p, '"');
++    if (!p) {
++        return;
++    }
++    p++;
++    const char *e = strchr(p, '"');
++    if (!e) {
++        return;
++    }
++    int n = e - p;
++    if (n >= outsz) {
++        n = outsz - 1;
++    }
++    memcpy(out, p, n);
++    out[n] = 0;
++}
++
++static int json_get_int(const char *json, const char *key, int defv)
++{
++    char pat[64];
++    snprintf(pat, sizeof(pat), "\"%s\"", key);
++    const char *p = strstr(json, pat);
++    if (!p) {
++        return defv;
++    }
++    p = strchr(p + strlen(pat), ':');
++    return p ? atoi(p + 1) : defv;
++}
++
++static void wifi_parse_config(const char *json)
++{
++    W.ap_count = 0;
++    const char *p = strstr(json, "\"aps\"");
++    if (!p) {
++        return;
++    }
++    while (W.ap_count < 16 && (p = strchr(p, '{')) != NULL) {
++        const char *end = strchr(p, '}');
++        if (!end) {
++            break;
++        }
++        char chunk[256];
++        int n = end - p + 1;
++        if (n >= (int)sizeof(chunk)) {
++            n = sizeof(chunk) - 1;
++        }
++        memcpy(chunk, p, n);
++        chunk[n] = 0;
++        json_get_str(chunk, "ssid", (char *)W.aps[W.ap_count].ssid, 33);
++        char bssid[24] = "";
++        json_get_str(chunk, "bssid", bssid, sizeof(bssid));
++        unsigned b[6] = { 0x02, 0, 0, 0, 0, (unsigned)W.ap_count };
++        sscanf(bssid, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]);
++        for (int i = 0; i < 6; i++) {
++            W.aps[W.ap_count].bssid[i] = b[i];
++        }
++        W.aps[W.ap_count].rssi = json_get_int(chunk, "rssi", -50);
++        W.aps[W.ap_count].auth = json_get_int(chunk, "auth", 3);
++        W.aps[W.ap_count].ch = json_get_int(chunk, "ch", 6);
++        W.ap_count++;
++        p = end + 1;
++    }
++}
++
++void espplay_wifi_config_updated(EspplayBridgeState *s)
++{
++    wifi_parse_config(s->wifi_json);
++    espplay_log("wifi config: %d APs", W.ap_count);
++}
++
++void espplay_wifi_connect_result(int ok, int8_t rssi, int channel,
++                                 const uint8_t *bssid, int authmode)
++{
++    if (ok) {
++        W.connected = true;
++        W.connecting = false;
++        W.rssi = rssi;
++        W.channel = channel;
++        W.authmode = authmode;
++        if (bssid) {
++            memcpy(W.bssid, bssid, 6);
++        }
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_CONNECTED);
++        wifi_post_got_ip();
++    } else {
++        W.connected = false;
++        W.connecting = false;
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_DISCONNECTED);
++    }
++}
++
++void espplay_wifi_sim_event(int type, int reason)
++{
++    if (type == 1) {
++        W.connected = false;
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_DISCONNECTED);
++    } else if (type == 2) {
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_START);
++    }
++}
++
++/* --------------------------------------------------------- frame path */
++
++typedef struct {
++    uint8_t *data;
++    int len;
++} RxCtx;
++
++void espplay_wifi_rx_call_done(uint32_t r0, uint32_t r1, void *ctx)
++{
++    g_free(ctx);
++}
++
++void espplay_wifi_rx_malloc_done(uint32_t r0, uint32_t r1, void *ctx)
++{
++    RxCtx *c = ctx;
++    CPUState *cpu = qemu_get_cpu(0);
++    if (r0 == 0 || !cpu) {
++        g_free(c);
++        return;
++    }
++    wifi_mem_write(cpu, r0, c->data, c->len);
++    uint32_t args[3] = { r0, (uint32_t)c->len, r0 };
++    espplay_qcall_request(W.rxcb, args, 3, espplay_wifi_rx_call_done, c);
++}
++
++void espplay_wifi_frame_rx(const uint8_t *buf, size_t size)
++{
++    if (!W.rxcb || !W.connected || espplay_qcall_active()) {
++        return;
++    }
++    uint32_t malloc_addr = 0;
++    if (!espplay_sym_lookup("malloc", &malloc_addr)) {
++        return;
++    }
++    RxCtx *c = g_malloc(sizeof(*c) + size);
++    c->data = (uint8_t *)(c + 1);
++    c->len = size;
++    memcpy(c->data, buf, size);
++    uint32_t args[1] = { (uint32_t)size };
++    espplay_qcall_request(malloc_addr, args, 1, espplay_wifi_rx_malloc_done, c);
++}
++
++/* ------------------------------------------------------- hook handlers */
++
++void espplay_wifi_send_connect_req(const uint8_t *p, int n)
++{
++    espplay_send_msg(espplay_bridge_get(), ESPPLAY_MSG_WIFI_CONNECT_REQ, p, n);
++}
++
++bool espplay_hook_wifi_fn(CPUState *cpu, uint32_t pc, const char *sym)
++{
++    if (strcmp(sym, "esp_wifi_init") == 0 || strcmp(sym, "esp_wifi_init_internal") == 0) {
++        W.inited = true;
++        uint32_t a;
++        if (espplay_sym_lookup("WIFI_EVENT", &a)) {
++            wifi_mem_read(cpu, a, &W.ev_base_wifi, 4);
++        }
++        if (espplay_sym_lookup("IP_EVENT", &a)) {
++            wifi_mem_read(cpu, a, &W.ev_base_ip, 4);
++        }
++        espplay_sym_lookup("esp_event_post", &W.p_event_post);
++        if (!W.mac[0] && !W.mac[5]) {
++            W.mac[0] = 0x52; W.mac[1] = 0x54; W.mac[2] = 0x00;
++            W.mac[3] = 0x12; W.mac[4] = 0x34; W.mac[5] = 0x56;
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_deinit") == 0) {
++        W.inited = false;
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_set_mode") == 0) {
++        W.mode = espplay_get_arg(cpu, 0);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_get_mode") == 0) {
++        int mode = W.mode;
++        wifi_mem_write(cpu, espplay_get_arg(cpu, 0), &mode, 4);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_set_config") == 0) {
++        int ifx = espplay_get_arg(cpu, 0);
++        uint32_t cfg = espplay_get_arg(cpu, 1);
++        if (ifx == 0) {
++            uint8_t buf[96];
++            wifi_mem_read(cpu, cfg, buf, sizeof(buf));
++            memcpy(W.sta_ssid, buf, 32);
++            W.sta_ssid[32] = 0;
++            memcpy(W.sta_pass, buf + 32, 64);
++            W.sta_pass[64] = 0;
++            W.sta_configured = true;
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_get_config") == 0) {
++        int ifx = espplay_get_arg(cpu, 0);
++        uint32_t cfg = espplay_get_arg(cpu, 1);
++        if (ifx == 0) {
++            uint8_t buf[96] = { 0 };
++            memcpy(buf, W.sta_ssid, 32);
++            memcpy(buf + 32, W.sta_pass, 64);
++            wifi_mem_write(cpu, cfg, buf, sizeof(buf));
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_start") == 0) {
++        W.started = true;
++        espplay_set_ret(cpu, ESP_OK, 0);
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_START);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_stop") == 0) {
++        W.started = false;
++        W.connected = false;
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_connect") == 0) {
++        W.connecting = true;
++        uint8_t msg[2 + 33 + 66] = { 0 };
++        int sl = strlen((char *)W.sta_ssid);
++        int pl = strlen((char *)W.sta_pass);
++        msg[0] = sl;
++        memcpy(msg + 1, W.sta_ssid, sl);
++        msg[1 + sl] = pl;
++        memcpy(msg + 2 + sl, W.sta_pass, pl);
++        espplay_wifi_send_connect_req(msg, 2 + sl + pl);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_disconnect") == 0) {
++        W.connected = false;
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_STA_DISCONNECTED);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_scan_start") == 0) {
++        espplay_set_ret(cpu, ESP_OK, 0);
++        wifi_post_event(W.ev_base_wifi, WIFI_EVENT_SCAN_DONE);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_scan_stop") == 0) {
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_scan_get_ap_num") == 0) {
++        uint32_t n = W.ap_count;
++        wifi_mem_write(cpu, espplay_get_arg(cpu, 0), &n, 4);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_scan_get_ap_records") == 0) {
++        uint32_t pn = espplay_get_arg(cpu, 0);
++        uint32_t recs = espplay_get_arg(cpu, 1);
++        uint32_t n = 0;
++        wifi_mem_read(cpu, pn, &n, 4);
++        if (n > (uint32_t)W.ap_count) {
++            n = W.ap_count;
++        }
++        for (uint32_t i = 0; i < n; i++) {
++            uint8_t rec[64] = { 0 };
++            memcpy(rec, W.aps[i].bssid, 6);
++            memcpy(rec + 6, W.aps[i].ssid, 32);
++            rec[39] = W.aps[i].ch;
++            int sec = 0;
++            memcpy(rec + 40, &sec, 4);
++            rec[44] = (uint8_t)W.aps[i].rssi;
++            int auth = W.aps[i].auth;
++            memcpy(rec + 48, &auth, 4);
++            wifi_mem_write(cpu, recs + i * 112, rec, sizeof(rec));
++        }
++        wifi_mem_write(cpu, pn, &n, 4);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_sta_get_ap_info") == 0) {
++        uint32_t rec = espplay_get_arg(cpu, 0);
++        uint8_t buf[64] = { 0 };
++        memcpy(buf, W.bssid, 6);
++        memcpy(buf + 6, W.sta_ssid, 32);
++        buf[39] = W.channel;
++        int sec = 0;
++        memcpy(buf + 40, &sec, 4);
++        buf[44] = (uint8_t)W.rssi;
++        int auth = W.authmode;
++        memcpy(buf + 48, &auth, 4);
++        wifi_mem_write(cpu, rec, buf, sizeof(buf));
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_get_ip_info") == 0) {
++        uint32_t info[3] = {
++            W.connected ? 0x0F02000A : 0,
++            W.connected ? 0x00FFFFFF : 0,
++            W.connected ? 0x0202000A : 0,
++        };
++        wifi_mem_write(cpu, espplay_get_arg(cpu, 1), info, sizeof(info));
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_set_ps") == 0 ||
++        strcmp(sym, "esp_wifi_set_max_tx_power") == 0 ||
++        strcmp(sym, "esp_wifi_set_channel") == 0 ||
++        strcmp(sym, "esp_wifi_set_log_level") == 0 ||
++        strcmp(sym, "esp_wifi_internal_set_log_level") == 0 ||
++        strcmp(sym, "esp_wifi_set_mac") == 0 ||
++        strcmp(sym, "esp_wifi_internal_update_ap_info") == 0 ||
++        strcmp(sym, "esp_wifi_internal_set_sta_config") == 0) {
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_get_mac") == 0) {
++        wifi_mem_write(cpu, espplay_get_arg(cpu, 1), W.mac, 6);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_internal_tx") == 0) {
++        uint32_t buf = espplay_get_arg(cpu, 1);
++        int len = espplay_get_arg(cpu, 2);
++        if (len > 0 && len <= 1600) {
++            uint8_t frame[1600];
++            wifi_mem_read(cpu, buf, frame, len);
++            extern void espplay_wifi_frame_tx(const uint8_t *buf, size_t size);
++            espplay_wifi_frame_tx(frame, len);
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_internal_reg_rxcb") == 0) {
++        W.rxcb = espplay_get_arg(cpu, 1);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_internal_free_rx_buffer") == 0) {
++        uint32_t eb = espplay_get_arg(cpu, 0);
++        if (eb) {
++            uint32_t free_addr = 0;
++            if (espplay_sym_lookup("free", &free_addr)) {
++                uint32_t args[1] = { eb };
++                espplay_qcall_request(free_addr, args, 1, NULL, NULL);
++            }
++        }
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    if (strcmp(sym, "esp_wifi_ap_get_sta_list") == 0) {
++        uint32_t p = espplay_get_arg(cpu, 0);
++        uint32_t zero = 0;
++        wifi_mem_write(cpu, p, &zero, 4);
++        espplay_set_ret(cpu, ESP_OK, 0);
++        return true;
++    }
++    return false;
++}
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index dc9ff3562c..1b44d55751 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -349,3 +349,11 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++
++# ESP32 Playground bridge (patched build)
++specific_ss.add(files(
++  'espplay_bridge.c',
++  'espplay_core.c',
++  'espplay_wifi.c',
++  'espplay_ble.c',
++  'espplay_hooks.c'))
+diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
+index f3a824cb23..17cd12be92 100644
+--- a/hw/riscv/esp32c3.c
++++ b/hw/riscv/esp32c3.c
+@@ -413,12 +413,20 @@ static void esp32c3_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(machine), "efuse", &ms->efuse, TYPE_ESP32C3_EFUSE);
+     object_initialize_child(OBJECT(machine), "clock", &ms->clock, TYPE_ESP32C3_CLOCK);
+     object_initialize_child(OBJECT(machine), "sha", &ms->sha, TYPE_ESP32C3_SHA);
+-    object_initialize_child(OBJECT(machine), "aes", &ms->aes, TYPE_ESP32C3_AES);
++    if (object_class_by_name(TYPE_ESP32C3_AES)) {
++        object_initialize_child(OBJECT(machine), "aes", &ms->aes, TYPE_ESP32C3_AES);
++    }
+     object_initialize_child(OBJECT(machine), "gdma", &ms->gdma, TYPE_ESP32C3_GDMA);
+-    object_initialize_child(OBJECT(machine), "rsa", &ms->rsa, TYPE_ESP32C3_RSA);
++    if (object_class_by_name(TYPE_ESP32C3_RSA)) {
++        object_initialize_child(OBJECT(machine), "rsa", &ms->rsa, TYPE_ESP32C3_RSA);
++    }
+     object_initialize_child(OBJECT(machine), "hmac", &ms->hmac, TYPE_ESP32C3_HMAC);
+-    object_initialize_child(OBJECT(machine), "ds", &ms->ds, TYPE_ESP32C3_DS);
+-    object_initialize_child(OBJECT(machine), "xts_aes", &ms->xts_aes, TYPE_ESP32C3_XTS_AES);
++    if (object_class_by_name(TYPE_ESP32C3_DS)) {
++        object_initialize_child(OBJECT(machine), "ds", &ms->ds, TYPE_ESP32C3_DS);
++    }
++    if (object_class_by_name(TYPE_ESP32C3_XTS_AES)) {
++        object_initialize_child(OBJECT(machine), "xts_aes", &ms->xts_aes, TYPE_ESP32C3_XTS_AES);
++    }
+     object_initialize_child(OBJECT(machine), "timg0", &ms->timg[0], TYPE_ESP32C3_TIMG);
+     object_initialize_child(OBJECT(machine), "timg1", &ms->timg[1], TYPE_ESP32C3_TIMG);
+     object_initialize_child(OBJECT(machine), "systimer", &ms->systimer, TYPE_ESP32C3_SYSTIMER);
+@@ -599,15 +607,17 @@ static void esp32c3_machine_init(MachineState *machine)
+     /* AES realization */
+     {
+         ms->aes.parent.gdma = ESP_GDMA(&ms->gdma);
++        if (object_class_by_name(TYPE_ESP32C3_AES)) {
+         sysbus_realize(SYS_BUS_DEVICE(&ms->aes), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->aes), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_AES_BASE, mr, 0);
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ms->aes), 0,
+                            qdev_get_gpio_in(intmatrix_dev, ETS_AES_INTR_SOURCE));
++        }
+     }
+ 
+-    /* RSA realization */
+-    {
++    /* RSA realization (device may be absent in gcrypt-limited builds) */
++    if (object_class_by_name(TYPE_ESP32C3_RSA)) {
+         sysbus_realize(SYS_BUS_DEVICE(&ms->rsa), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->rsa), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_RSA_BASE, mr, 0);
+@@ -623,8 +633,8 @@ static void esp32c3_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_HMAC_BASE, mr, 0);
+     }
+ 
+-    /* Digital Signature realization */
+-    {
++    /* Digital Signature realization (device may be absent) */
++    if (object_class_by_name(TYPE_ESP32C3_DS)) {
+         ms->ds.parent.hmac = ESP_HMAC(&ms->hmac);
+         ms->ds.parent.aes = ESP_AES(&ms->aes);
+         ms->ds.parent.rsa = ESP_RSA(&ms->rsa);
+@@ -638,9 +648,11 @@ static void esp32c3_machine_init(MachineState *machine)
+     {
+         ms->xts_aes.efuse = ESP_EFUSE(&ms->efuse);
+         ms->xts_aes.clock = &ms->clock;
+-        qdev_realize(DEVICE(&ms->xts_aes), &ms->periph_bus, &error_fatal);
+-        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->xts_aes), 0);
+-        memory_region_add_subregion_overlap(sys_mem, DR_REG_AES_XTS_BASE, mr, 0);
++        if (object_class_by_name(TYPE_ESP32C3_XTS_AES)) {
++            qdev_realize(DEVICE(&ms->xts_aes), &ms->periph_bus, &error_fatal);
++            MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ms->xts_aes), 0);
++            memory_region_add_subregion_overlap(sys_mem, DR_REG_AES_XTS_BASE, mr, 0);
++        }
+     }
+ 
+     /* RGB display realization */
+@@ -666,6 +678,8 @@ static void esp32c3_machine_init(MachineState *machine)
+ static void esp32c3_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
++    extern void machine_class_allow_dynamic_sysbus_dev(MachineClass *mc, const char *type);
++    machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
+     mc->desc = "Espressif ESP32-C3 machine";
+     mc->default_cpu_type = TYPE_ESP_RISCV_CPU;
+     mc->init = esp32c3_machine_init;
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index f9bd03f3fd..474223b09b 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1577,7 +1577,7 @@ static sd_rsp_type_t emmc_cmd_SEND_EXT_CSD(SDState *sd, SDRequest req)
+ /* CMD9 */
+ static sd_rsp_type_t spi_cmd_SEND_CSD(SDState *sd, SDRequest req)
+ {
+-    if (sd->state != sd_standby_state) {
++    if (sd->state != sd_transfer_state) {
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+@@ -1596,7 +1596,7 @@ static sd_rsp_type_t sd_cmd_SEND_CSD(SDState *sd, SDRequest req)
+ /* CMD10 */
+ static sd_rsp_type_t spi_cmd_SEND_CID(SDState *sd, SDRequest req)
+ {
+-    if (sd->state != sd_standby_state) {
++    if (sd->state != sd_transfer_state) {
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+@@ -1649,7 +1649,8 @@ static sd_rsp_type_t sd_cmd_SEND_STATUS(SDState *sd, SDRequest req)
+     }
+ 
+     if (sd_is_spi(sd)) {
+-        return sd_r2_s;
++        /* SSI translates the native status word into SPI R2. */
++        return sd_r1;
+     }
+ 
+     return sd_req_rca_same(sd, req) ? sd_r1 : sd_r0;
+diff --git a/hw/sd/ssi-sd.c b/hw/sd/ssi-sd.c
+index 15940515ab..5161c60226 100644
+--- a/hw/sd/ssi-sd.c
++++ b/hw/sd/ssi-sd.c
+@@ -55,6 +55,7 @@ typedef enum {
+ struct ssi_sd_state {
+     SSIPeripheral ssidev;
+     uint32_t mode;
++    bool idle;
+     int cmd;
+     uint8_t cmdarg[4];
+     uint8_t response[5];
+@@ -180,7 +181,8 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+                 /* CMD8/CMD58 returns R3/R7 response */
+                 DPRINTF("Returned R3/R7\n");
+                 s->arglen = 5;
+-                s->response[0] = 1;
++                /* R1 reports SPI idle state separately from the OCR power-up bit. */
++                s->response[0] = s->idle ? 1 : 0;
+                 memcpy(&s->response[1], longresp, 4);
+             } else if (s->arglen != 4) {
+                 BADF("Unexpected response to cmd %d\n", s->cmd);
+@@ -235,6 +237,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+                 if (status & 0xff)
+                     status |= SSI_SDR_PARAMETER_ERROR;
+                 s->response[0] = status >> 8;
++                if (s->cmd == 0 || s->cmd == 41) s->idle = (s->response[0] & 1) != 0;
+                 s->response[1] = status;
+                 DPRINTF("Card status 0x%02x\n", status);
+             }
+@@ -347,11 +350,12 @@ static int ssi_sd_post_load(void *opaque, int version_id)
+ 
+ static const VMStateDescription vmstate_ssi_sd = {
+     .name = "ssi_sd",
+-    .version_id = 7,
+-    .minimum_version_id = 7,
++    .version_id = 8,
++    .minimum_version_id = 8,
+     .post_load = ssi_sd_post_load,
+     .fields = (const VMStateField []) {
+         VMSTATE_UINT32(mode, ssi_sd_state),
++        VMSTATE_BOOL(idle, ssi_sd_state),
+         VMSTATE_INT32(cmd, ssi_sd_state),
+         VMSTATE_UINT8_ARRAY(cmdarg, ssi_sd_state, 4),
+         VMSTATE_UINT8_ARRAY(response, ssi_sd_state, 5),
+@@ -378,6 +382,7 @@ static void ssi_sd_reset(DeviceState *dev)
+     ssi_sd_state *s = SSI_SD(dev);
+ 
+     s->mode = SSI_SD_CMD;
++    s->idle = true;
+     s->cmd = 0;
+     memset(s->cmdarg, 0, sizeof(s->cmdarg));
+     memset(s->response, 0, sizeof(s->response));
+diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
+index 65ca6663a0..1f9583f465 100644
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -12,12 +12,15 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "sysemu/sysemu.h"
++#include "exec/address-spaces.h"
++#include "qemu/bswap.h"
+ #include "hw/hw.h"
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
+ #include "hw/irq.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/ssi/ssi.h"
++#include "hw/misc/espplay_bridge.h"
+ #include "hw/ssi/esp32_spi.h"
+ #include "hw/misc/esp32_flash_enc.h"
+ 
+@@ -84,6 +87,9 @@ static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
+     case A_SPI_W0 ... A_SPI_W0 + (ESP32_SPI_BUF_WORDS - 1) * sizeof(uint32_t):
+         r = s->data_reg[(addr - A_SPI_W0) / sizeof(uint32_t)];
+         break;
++    case 0x100: r = s->dma_conf; break;
++    case 0x104: r = s->dma_out_link; break;
++    case 0x108: r = s->dma_in_link; break;
+     case A_SPI_EXT2:
+         r = 0;
+         break;
+@@ -135,6 +141,21 @@ static void esp32_spi_write(void *opaque, hwaddr addr,
+     case A_SPI_PIN:
+         s->pin_reg = value;
+         break;
++    case 0x100:
++        s->dma_conf = value;
++        if (value & (1u << 3)) s->dma_tx_active = false;
++        if (value & (1u << 2)) s->dma_rx_active = false;
++        break;
++    case 0x104:
++        s->dma_out_link = value;
++        if (value & (1u << 28)) s->dma_tx_active = false;
++        if (value & (1u << 29)) s->dma_tx_active = true;
++        break;
++    case 0x108:
++        s->dma_in_link = value;
++        if (value & (1u << 28)) s->dma_rx_active = false;
++        if (value & (1u << 29)) s->dma_rx_active = true;
++        break;
+     case A_SPI_CMD:
+         esp32_spi_do_command(s, value);
+         break;
+@@ -158,11 +179,15 @@ static void esp32_spi_txrx_buffer(Esp32SpiState *s, void *buf, int tx_bytes, int
+     uint8_t *c_buf = (uint8_t*) buf;
+     for (int i = 0; i < bytes; ++i) {
+         uint8_t byte = 0;
+-        if (byte < tx_bytes) {
++        if (i < tx_bytes) {
+             memcpy(&byte, c_buf + i, 1);
+         }
++        /* espplay: route TX bytes to the virtual SPI slave (TFT model) */
++        espplay_spi_slave_xfer(s->bus_nr, byte);
+         uint32_t res = ssi_transfer(s->spi, byte);
+-        if (byte < rx_bytes) {
++        uint8_t touch_rx;
++        if (espplay_touch_xfer(s->bus_nr, byte, &touch_rx)) res = touch_rx;
++        if (i < rx_bytes) {
+             memcpy(c_buf + i, &res, 1);
+         }
+     }
+@@ -170,13 +195,77 @@ static void esp32_spi_txrx_buffer(Esp32SpiState *s, void *buf, int tx_bytes, int
+ 
+ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
+ {
++    /* espplay: transaction framing for the virtual slave (0=start) */
++    if (espplay_spi_slave_exists(s->bus_nr)) {
++        espplay_spi_slave_cs(s->bus_nr, value);
++    }
+     for (int i = 0; i < ESP32_SPI_CS_COUNT; ++i) {
+         qemu_set_irq(s->cs_gpio[i], ((s->pin_reg & (1 << i)) == 0) ? value : 1);
+     }
+ }
+ 
++/* ESP32 DMA linked-list descriptors live in the 0x3ffxxxxx region.  Each
++ * descriptor is { size:12, length:12, flags:8; buffer; next }.  Bound both
++ * the data length and number of descriptors: a malformed guest must not make
++ * the emulator follow a circular list forever. */
++#define ESPPLAY_SPI_DMA_MAX (128 * 1024)
++#define ESPPLAY_SPI_DMA_DESCRIPTORS 4096
++
++static void esp32_spi_dma_copy(uint32_t link, uint8_t *data, size_t len, bool rx)
++{
++    uint32_t desc = 0x3ff00000 | (link & 0xfffff);
++    size_t done = 0;
++    for (int i = 0; desc && done < len && i < ESPPLAY_SPI_DMA_DESCRIPTORS; i++) {
++        uint8_t raw[12];
++        cpu_physical_memory_read(desc, raw, sizeof(raw));
++        uint32_t flags = ldl_le_p(raw);
++        uint32_t buf = ldl_le_p(raw + 4);
++        uint32_t next = ldl_le_p(raw + 8);
++        size_t capacity = flags & 0xfff;
++        size_t available = rx ? capacity : (flags >> 12) & 0xfff;
++        if (!(flags & (1u << 31)) || !buf || !available || available > capacity) {
++            break;
++        }
++        size_t n = MIN(available, len - done);
++        if (rx) {
++            cpu_physical_memory_write(buf, data + done, n);
++            flags = (flags & ~(0xfffu << 12)) | ((uint32_t)n << 12);
++            flags &= ~(1u << 31);
++            if (done + n == len) flags |= 1u << 30;
++            stl_le_p(raw, flags);
++            cpu_physical_memory_write(desc, raw, 4);
++        } else {
++            cpu_physical_memory_read(buf, data + done, n);
++        }
++        done += n;
++        if (!rx && (flags & (1u << 30))) break;
++        desc = next;
++    }
++}
++
+ static void esp32_spi_transaction(Esp32SpiState *s, Esp32SpiTransaction *t)
+ {
++    uint8_t *dma_data = NULL;
++    uint32_t *pio_data = t->data;
++    int bytes = MAX(t->data_tx_bytes, t->data_rx_bytes);
++    bool dma_tx = s->dma_tx_active && (s->dma_out_link & 0xfffff);
++    bool dma_rx = s->dma_rx_active && (s->dma_in_link & 0xfffff);
++    if (bytes > ESPPLAY_SPI_DMA_MAX) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32 spi: oversized transfer\n");
++        return;
++    }
++    if (dma_tx || dma_rx) {
++        dma_data = g_malloc0(MAX(bytes, 1));
++        if (dma_tx) {
++            esp32_spi_dma_copy(s->dma_out_link, dma_data, t->data_tx_bytes, false);
++        } else if (pio_data) {
++            memcpy(dma_data, pio_data, MIN(t->data_tx_bytes, ESP32_SPI_BUF_WORDS * 4));
++        }
++        t->data = (uint32_t *)dma_data;
++    } else if (bytes > ESP32_SPI_BUF_WORDS * 4) {
++        qemu_log_mask(LOG_GUEST_ERROR, "esp32 spi: PIO transfer exceeds FIFO\n");
++        return;
++    }
+     esp32_spi_cs_set(s, 0);
+     esp32_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, 0);
+     esp32_spi_txrx_buffer(s, &t->addr, t->addr_bytes, 0);
+@@ -185,6 +274,15 @@ static void esp32_spi_transaction(Esp32SpiState *s, Esp32SpiTransaction *t)
+     }
+     esp32_spi_txrx_buffer(s, t->data, t->data_tx_bytes, t->data_rx_bytes);
+     esp32_spi_cs_set(s, 1);
++    if (dma_data) {
++        if (dma_rx) {
++            esp32_spi_dma_copy(s->dma_in_link, dma_data, t->data_rx_bytes, true);
++        } else if (pio_data) {
++            memcpy(pio_data, dma_data, MIN(t->data_rx_bytes, ESP32_SPI_BUF_WORDS * 4));
++        }
++        g_free(dma_data);
++    }
++    s->dma_tx_active = s->dma_rx_active = false;
+ }
+ 
+ /* Convert one of the hardware "bitlen" registers to a byte count */
+@@ -298,7 +396,10 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+ 
+     case R_SPI_CMD_USR_MASK:
+         maybe_encrypt_data(s);
+-        if (FIELD_EX32(s->user_reg, SPI_USER, COMMAND) || FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN)) {
++        /* espplay fix: only emit the command phase when the USER.COMMAND
++         * enable bit is set. Checking COMMAND_BITLEN alone sent phantom
++         * bytes (stale reset value) ahead of every pure-data transaction. */
++        if (FIELD_EX32(s->user_reg, SPI_USER, COMMAND)) {
+             t.cmd = FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_VALUE);
+             t.cmd_bytes = bitlen_to_bytes(FIELD_EX32(s->user2_reg, SPI_USER2, COMMAND_BITLEN));
+         } else {
+@@ -344,10 +445,26 @@ static void esp32_spi_reset_hold(Object *obj, ResetType type)
+     s->user2_reg = FIELD_DP32(0, SPI_USER2, COMMAND_BITLEN, 4);
+     s->user2_reg = FIELD_DP32(s->user2_reg, SPI_USER2, COMMAND_VALUE, 0);
+     s->status_reg = 0;
++    s->dma_conf = s->dma_out_link = s->dma_in_link = 0;
++    s->dma_tx_active = s->dma_rx_active = false;
+ }
+ 
+ static void esp32_spi_realize(DeviceState *dev, Error **errp)
+ {
++    Esp32SpiState *s = ESP32_SPI(dev);
++    /* espplay: derive the controller index from the device name ("spi0".."spi3").
++     * instance_init is too early for the canonical path. */
++    s->bus_nr = 0;
++    const char *comp = object_get_canonical_path_component(OBJECT(s));
++    if (comp) {
++        const char *d = comp;
++        while (*d && !g_ascii_isdigit(*d)) {
++            d++;
++        }
++        if (*d) {
++            s->bus_nr = atoi(d);
++        }
++    }
+ }
+ 
+ static void esp32_spi_init(Object *obj)
+@@ -355,6 +472,8 @@ static void esp32_spi_init(Object *obj)
+     Esp32SpiState *s = ESP32_SPI(obj);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+ 
++    s->bus_nr = -1; /* espplay: resolved in realize from the device name */
++
+     memory_region_init_io(&s->iomem, obj, &esp32_spi_ops, s,
+                           TYPE_ESP32_SPI, ESP32_SPI_REG_SIZE);
+     sysbus_init_mmio(sbd, &s->iomem);
+diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
+index f0f0d6499b..ad8c0d163d 100644
+--- a/hw/timer/esp32_timg.c
++++ b/hw/timer/esp32_timg.c
+@@ -635,7 +635,7 @@ static void esp32_timg_init(Object *obj)
+ }
+ 
+ static Property esp32_timg_properties[] = {
+-    DEFINE_PROP_BOOL("wdt_disable", Esp32TimgState, wdt_disable, false),
++    DEFINE_PROP_BOOL("wdt_disable", Esp32TimgState, wdt_disable, true),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
+index 5866207480..c16eb846c7 100644
+--- a/hw/xtensa/Kconfig
++++ b/hw/xtensa/Kconfig
+@@ -25,6 +25,7 @@ config XTENSA_ESP32
+     default y
+     depends on XTENSA
+     select SSI
++    select SSI_SD
+     select SSI_M25P80
+     select UNIMP
+     select OPENCORES_ETH
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index c3cf32e030..c8159560e6 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -27,6 +27,8 @@
+ #include "hw/xtensa/esp32.h"
+ #include "hw/misc/ssi_psram.h"
+ #include "hw/sd/dwc_sdmmc.h"
++#include "hw/sd/sd.h"
++#include "hw/misc/espplay_bridge.h"
+ #include "core-esp32/core-isa.h"
+ #include "qemu/datadir.h"
+ #include "sysemu/sysemu.h"
+@@ -112,12 +114,28 @@ static void esp32_cpu_reset(void* opaque, int n, int level)
+     Esp32SocState *s = ESP32_SOC(opaque);
+     if (level) {
+         s->requested_reset = (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
+-        /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
+-         * when -no-reboot option is given.
+-         */
+-        ShutdownCause cause = (n == 0) ? SHUTDOWN_CAUSE_GUEST_RESET : SHUTDOWN_CAUSE_SUBSYSTEM_RESET;
+         s->rtc_cntl.reset_cause[n] = ESP32_SW_CPU_RESET;
+-        qemu_system_reset_request(cause);
++        if (n == 1) {
++            /* App CPU: reset synchronously and start from the boot address
++             * configured through DPORT_APPCPU_BOOT_ADDR. QEMU does not load a
++             * real ESP32 ROM for the app CPU, so its reset vector is erased
++             * flash (0xFF); without this the app CPU strands at the invalid
++             * reset vector. Using qemu_system_reset_request here would reset the
++             * whole system (reboot loop); instead reset only CPU1. This uses the
++             * architectural boot-address register, not a hard-coded PC.
++             */
++            cpu_reset(CPU(&s->cpu[1]));
++            s->cpu[1].env.sregs[CPENABLE] = 0xff;
++            if (s->dport.appcpu_boot_addr) {
++                s->cpu[1].env.pc = s->dport.appcpu_boot_addr;
++            }
++        } else {
++            /* Use different cause for PRO CPU so that its reset doesn't cause
++             * QEMU to exit, when -no-reboot option is given.
++             */
++            ShutdownCause cause = SHUTDOWN_CAUSE_GUEST_RESET;
++            qemu_system_reset_request(cause);
++        }
+     }
+ }
+ 
+@@ -167,7 +185,9 @@ static void esp32_soc_reset(DeviceState *dev)
+         device_cold_reset(DEVICE(&s->dport));
+         device_cold_reset(DEVICE(&s->intmatrix));
+         device_cold_reset(DEVICE(&s->aes));
+-        device_cold_reset(DEVICE(&s->rsa));
++        if (object_class_by_name(TYPE_ESP32_RSA)) {
++            device_cold_reset(DEVICE(&s->rsa));
++        }
+         device_cold_reset(DEVICE(&s->gpio));
+         for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->uart[i]));
+@@ -205,6 +225,15 @@ static void esp32_soc_reset(DeviceState *dev)
+         remove_cpu_watchpoints(&s->cpu[1]);
+         cpu_reset(CPU(&s->cpu[1]));
+         s->cpu[1].env.sregs[CPENABLE] = 0xff;
++        /* Start the app CPU from the boot address configured through
++         * DPORT_APPCPU_BOOT_ADDR. QEMU does not load a real ESP32 ROM for the
++         * app CPU, so its reset vector is erased flash (0xFF); without this the
++         * app CPU strands at the invalid reset vector instead of running the
++         * image's app-CPU entry point. This uses the architectural boot address
++         * register, not a hard-coded PC. */
++        if (s->dport.appcpu_boot_addr) {
++            s->cpu[1].env.pc = s->dport.appcpu_boot_addr;
++        }
+     }
+     s->requested_reset = 0;
+ }
+@@ -395,8 +424,10 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+         sysbus_connect_irq(SYS_BUS_DEVICE(&s->crosscore_int), index, target);
+     }
+ 
+-    qdev_realize(DEVICE(&s->rsa), &s->periph_bus, &error_fatal);
+-    esp32_soc_add_periph_device(sys_mem, &s->rsa, DR_REG_RSA_BASE);
++    if (object_class_by_name(TYPE_ESP32_RSA)) {
++        qdev_realize(DEVICE(&s->rsa), &s->periph_bus, &error_fatal);
++        esp32_soc_add_periph_device(sys_mem, &s->rsa, DR_REG_RSA_BASE);
++    }
+ 
+     qdev_realize(DEVICE(&s->sha), &s->periph_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->sha, DR_REG_SHA_BASE);
+@@ -525,6 +556,14 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
+     memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
+ 
++    /* Diagnostic only: absent radio blocks read as zero. */
++    create_unimplemented_device("esp32.btref", 0x3ff71000, 0x1000);
++    esp32_soc_add_unimp_device(sys_mem, "esp32.bt", DR_REG_BT_BASE, 0x1000);
++    esp32_soc_add_unimp_device(sys_mem, "esp32.radio3", 0x3ff73000, 0x1000);
++    esp32_soc_add_unimp_device(sys_mem, "esp32.nrx", 0x3ff5c000, 0x1000);
++    esp32_soc_add_unimp_device(sys_mem, "esp32.bb", 0x3ff5d000, 0x1000);
++    esp32_soc_add_unimp_device(sys_mem, "esp32.fe", 0x3ff45000, 0x2000);
++    esp32_soc_add_unimp_device(sys_mem, "esp32.wdev", 0x3ff75000, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.analog", DR_REG_ANA_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_SENS_BASE, 0x400);
+@@ -651,7 +690,9 @@ static void esp32_soc_init(Object *obj)
+ 
+     object_initialize_child(obj, "ledc", &s->ledc, TYPE_ESP32_LEDC);
+ 
+-    object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
++    if (object_class_by_name(TYPE_ESP32_RSA)) {
++        object_initialize_child(obj, "rsa", &s->rsa, TYPE_ESP32_RSA);
++    }
+ 
+     object_initialize_child(obj, "efuse", &s->efuse, TYPE_ESP32_EFUSE);
+ 
+@@ -710,6 +751,8 @@ struct Esp32MachineState {
+ 
+     Esp32SocState esp32;
+     DeviceState *flash_dev;
++    bool sd_spi;
++    bool sd_spi_hspi;
+ };
+ #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
+ 
+@@ -790,11 +833,20 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+     memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
+ }
+ 
+-static void esp32_machine_init_sd(Esp32SocState *ss)
++static void esp32_machine_init_sd(Esp32SocState *ss, bool spi, bool hspi)
+ {
+     DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
+     if (dinfo) {
+         DeviceState *card;
++        if (spi) {
++            /* Software CS on GPIO5; choose the controller used by the guest. */
++            DeviceState *adapter = ssi_create_peripheral(ss->spi[hspi ? 2 : 3].spi, "ssi-sd");
++            espplay_sd_attach(qdev_get_gpio_in_named(adapter, SSI_GPIO_CS, 0), 5);
++            card = qdev_new(TYPE_SD_CARD_SPI);
++            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
++            qdev_realize_and_unref(card, qdev_get_child_bus(adapter, "sd-bus"), &error_fatal);
++            return;
++        }
+ 
+         card = qdev_new(TYPE_SD_CARD);
+         qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+@@ -845,7 +897,7 @@ static void esp32_machine_init(MachineState *machine)
+ 
+     esp32_machine_init_openeth(ss);
+ 
+-    esp32_machine_init_sd(ss);
++    esp32_machine_init_sd(ss, ms->sd_spi, ms->sd_spi_hspi);
+ 
+     /* Need MMU initialized prior to ELF loading,
+      * so that ELF gets loaded into virtual addresses
+@@ -936,10 +988,34 @@ static ram_addr_t esp32_fixup_ram_size(ram_addr_t requested_size)
+     return size;
+ }
+ 
++static bool esp32_machine_get_sd_spi(Object *obj, Error **errp)
++{
++    return ESP32_MACHINE(obj)->sd_spi;
++}
++
++static void esp32_machine_set_sd_spi(Object *obj, bool value, Error **errp)
++{
++    ESP32_MACHINE(obj)->sd_spi = value;
++}
++
+ /* Initialize machine type */
++static bool esp32_machine_get_sd_spi_hspi(Object *obj, Error **errp)
++{
++    return ESP32_MACHINE(obj)->sd_spi_hspi;
++}
++
++static void esp32_machine_set_sd_spi_hspi(Object *obj, bool value, Error **errp)
++{
++    ESP32_MACHINE(obj)->sd_spi_hspi = value;
++}
++
+ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
++    extern void machine_class_allow_dynamic_sysbus_dev(MachineClass *mc, const char *type);
++    machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
++    object_class_property_add_bool(oc, "sd-spi", esp32_machine_get_sd_spi, esp32_machine_set_sd_spi);
++    object_class_property_add_bool(oc, "sd-spi-hspi", esp32_machine_get_sd_spi_hspi, esp32_machine_set_sd_spi_hspi);
+     mc->desc = "Espressif ESP32 machine";
+     mc->init = esp32_machine_init;
+     mc->max_cpus = 2;
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 5a60acff89..780fee4c1d 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -1108,6 +1108,8 @@ static ram_addr_t esp32s3_fixup_ram_size(ram_addr_t requested_size)
+ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
++    extern void machine_class_allow_dynamic_sysbus_dev(MachineClass *mc, const char *type);
++    machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
+     mc->desc = "Espressif ESP32S3 machine";
+     mc->init = esp32s3_machine_init;
+     mc->max_cpus = 2;
+diff --git a/include/exec/gdbstub.h b/include/exec/gdbstub.h
+index d73f424f56..eba6fe36a7 100644
+--- a/include/exec/gdbstub.h
++++ b/include/exec/gdbstub.h
+@@ -137,6 +137,7 @@ typedef struct {
+ GArray *gdb_get_register_list(CPUState *cpu);
+ 
+ void gdb_set_stop_cpu(CPUState *cpu);
++bool gdbstub_cpu_attached(CPUState *cpu);
+ 
+ /* in gdbstub-xml.c, generated by scripts/feature_to_c.py */
+ extern const GDBFeature gdb_static_features[];
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 39d8733e3e..13eb4553cc 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -30,9 +30,9 @@ typedef struct Esp32GpioState {
+     uint32_t strap_offset;
+ 
+     /* GPIO output loopback state */
+-    uint32_t gpio_out;
+-    uint32_t gpio_enable;
+-    uint32_t gpio_pullup;   /* bitmask: pins with pull-up enabled */
++    uint64_t gpio_out;
++    uint64_t gpio_enable;
++    uint64_t gpio_pullup;   /* bitmask: pins with pull-up enabled */
+     uint32_t out_off;       /* GPIO_OUT_REG offset */
+     uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
+     uint32_t out_w1tc_off;  /* GPIO_OUT_W1TC_REG offset */
+diff --git a/include/hw/i2c/esp32_i2c.h b/include/hw/i2c/esp32_i2c.h
+index b17dc75c8d..5816693e3c 100644
+--- a/include/hw/i2c/esp32_i2c.h
++++ b/include/hw/i2c/esp32_i2c.h
+@@ -21,6 +21,7 @@ typedef struct Esp32I2CState {
+     MemoryRegion iomem;
+     qemu_irq irq;
+     I2CBus *bus;
++    int bus_nr; /* espplay: controller index (i2c0=0, i2c1=1) */
+     Fifo8 rx_fifo;
+     Fifo8 tx_fifo;
+     bool trans_ongoing;
+diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
+index 3dfc0ab4ce..b4517ff8f7 100644
+--- a/include/hw/misc/esp32_dport.h
++++ b/include/hw/misc/esp32_dport.h
+@@ -74,6 +74,8 @@ typedef struct Esp32DportState {
+     uint32_t cpuperiod_sel;
+     uint32_t cache_ill_trap_en_reg;
+     uint32_t slave_spi_config_reg;
++    uint32_t bt_lpclk_div_int;
++    uint32_t bt_lpclk_div_frac;
+ 
+ } Esp32DportState;
+ 
+diff --git a/include/hw/misc/espplay_bridge.h b/include/hw/misc/espplay_bridge.h
+new file mode 100644
+index 0000000000..73210c601f
+--- /dev/null
++++ b/include/hw/misc/espplay_bridge.h
+@@ -0,0 +1,155 @@
++/*
++ * ESP32 Playground - host bridge device
++ *
++ * Copyright (c) 2026 ESP32 Playground contributors
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#ifndef HW_MISC_ESPPLAY_BRIDGE_H
++#define HW_MISC_ESPPLAY_BRIDGE_H
++
++#include "hw/sysbus.h"
++#include "qemu/sockets.h"
++#include "chardev/char-fe.h"
++#include "net/net.h"
++
++#define TYPE_ESPPLAY_BRIDGE "espplay.bridge"
++#define ESPPLAY_BRIDGE(obj) OBJECT_CHECK(EspplayBridgeState, (obj), TYPE_ESPPLAY_BRIDGE)
++
++/* Wire protocol: u32-le length (of type+payload), u8 type, payload. */
++enum EspplayMsgType {
++    /* QEMU -> backend */
++    ESPPLAY_MSG_HELLO           = 0x01, /* u32 proto, u8 chip */
++    ESPPLAY_MSG_GPIO_LEVEL      = 0x02, /* u8 pin, u8 level */
++    ESPPLAY_MSG_GPIO_MODE       = 0x03, /* u8 pin, u8 mode, u8 pull */
++    ESPPLAY_MSG_LEDC            = 0x04, /* u8 timer, u32 freq, u8 channel, u32 duty_permyriad */
++    ESPPLAY_MSG_RMT_FRAME       = 0x05, /* u8 channel, u16 n, bytes */
++    ESPPLAY_MSG_I2C_WRITE       = 0x06, /* u8 bus, u8 addr, u16 n, bytes */
++    ESPPLAY_MSG_UART_DATA       = 0x07, /* u8 uart, u16 n, bytes */
++    ESPPLAY_MSG_WIFI_TX_FRAME   = 0x08, /* u16 n, frame */
++    ESPPLAY_MSG_WIFI_RX_FRAME   = 0x09, /* u16 n, frame */
++    ESPPLAY_MSG_HCI_UP          = 0x0A, /* u16 n, packet */
++    ESPPLAY_MSG_WIFI_SCAN       = 0x0B,
++    ESPPLAY_MSG_WIFI_CONNECT_REQ= 0x0C, /* u8 ssid_len, ssid, u8 pass_len, pass */
++    ESPPLAY_MSG_WIFI_EVENT      = 0x0D, /* u8 event, u8 status */
++    ESPPLAY_MSG_ADC_READ        = 0x0E, /* u8 channel */
++    ESPPLAY_MSG_DHT22_DONE      = 0x0F, /* u8 pin */
++    ESPPLAY_MSG_LOG             = 0x10, /* ascii text (debug) */
++    ESPPLAY_MSG_DISPLAY_FB      = 0x11, /* u8 bus, u8 addr, u8 page, u8 col, 1024B fb */
++    ESPPLAY_MSG_LCD_TEXT        = 0x12, /* u8 bus, u8 addr, u8 row, u8 col, 32B text */
++    ESPPLAY_MSG_TFT_FRAME       = 0x13, /* u16 x, u16 y, u16 w, u16 h, u8 madctl,
++                                           u8 colmod, u32 nbytes, u16 pad,
++                                           rgb565 (BE) */
++
++    /* Backend -> QEMU */
++    ESPPLAY_CMD_PING            = 0x80,
++    ESPPLAY_CMD_GPIO_INPUT      = 0x81, /* u8 pin, u8 level */
++    ESPPLAY_CMD_ADC_VALUE       = 0x82, /* u8 channel, u16 value */
++    ESPPLAY_CMD_SENSOR_CFG      = 0x83, /* u8 kind, u8 bus, u8 addr, u16 n, params */
++    ESPPLAY_CMD_I2CDEV_ATTACH   = 0x84, /* u8 bus, u8 addr, u8 kind */
++    ESPPLAY_CMD_WIFI_CONFIG     = 0x85, /* u16 n, json */
++    ESPPLAY_CMD_WIFI_RESULT     = 0x86, /* u8 ok, s8 rssi, u8 channel, u8 bssid[6], u8 authmode */
++    ESPPLAY_CMD_WIFI_SIM        = 0x87, /* u8 type, u8 reason */
++    ESPPLAY_CMD_HCI_DOWN        = 0x88, /* u16 n, packet */
++    ESPPLAY_CMD_UART_INPUT      = 0x89, /* u8 uart, u16 n, bytes */
++    ESPPLAY_CMD_STATE_RESET     = 0x8A,
++    ESPPLAY_CMD_TOUCH           = 0x8B, /* u8 pressed, u16 x, u16 y (raw 12-bit) */
++};
++
++/* Kinds for ESPPLAY_CMD_SENSOR_CFG */
++enum EspplaySensorKind {
++    ESPPLAY_SENSOR_BME280  = 1,
++    ESPPLAY_SENSOR_MPU6050 = 2,
++    ESPPLAY_SENSOR_DS3231  = 3,
++    ESPPLAY_SENSOR_DHT22   = 4,
++    ESPPLAY_SENSOR_HCSR04  = 5,
++    ESPPLAY_SENSOR_SSD1306 = 6,
++    ESPPLAY_SENSOR_LCD1602 = 7,
++    ESPPLAY_SENSOR_NEOPIXEL= 8,
++    ESPPLAY_SENSOR_BUTTON  = 9,
++};
++
++typedef struct EspplayBridgeState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++    /*< public >*/
++    CharBackend chr;
++    uint8_t chip_id;
++
++    /* inbound reassembly buffer */
++    uint8_t *rxbuf;
++    uint32_t rxbuf_len;
++    uint32_t rxbuf_cap;
++
++    /* GPIO input drive from backend */
++    uint64_t gpio_input_val;
++    uint64_t gpio_input_mask;
++
++    /* ADC values injected by backend */
++    uint16_t adc_value[32];
++    uint32_t adc_mask;
++
++    /* NIC for WiFi frames */
++    NICState *nic;
++    NICConf nic_conf;
++
++    /* WiFi policy state (fed from backend) */
++    char wifi_json[2048];
++    uint32_t wifi_json_len;
++
++    /* HCI */
++    bool vhci_enabled;
++
++    /* hook framework */
++    char *elf_path;
++    uint32_t cave_addr;
++    MemoryRegion cave_mr;
++
++    /* TFT (SPI LCD) model — tft_bus < 0 disables it */
++    int32_t tft_bus;
++    int32_t tft_dc_pin;
++    uint32_t tft_w;
++    uint32_t tft_h;
++    int32_t touch_bus, touch_cs_pin, touch_irq_pin;
++} EspplayBridgeState;
++
++/* Global accessor used by patched peripheral models. NULL when the bridge
++ * device is not present (plain QEMU use). */
++EspplayBridgeState *espplay_bridge_get(void);
++
++/* Send a wire-protocol message to the backend. */
++void espplay_send_msg(EspplayBridgeState *s, uint8_t type,
++                      const uint8_t *payload, uint32_t plen);
++
++/* Notifications from peripheral models into the bridge (safe to call with
++ * no bridge present). */
++void espplay_gpio_out_update(int pin, int level);
++/* Optional GPIO-selected SPI SD card, attached by the ESP32 machine. */
++void espplay_sd_attach(qemu_irq cs, int pin);
++void espplay_gpio_mode_update(int pin, int mode, int pull);
++void espplay_ledc_update(int timer, uint32_t freq, int channel, uint32_t duty_permyriad);
++void espplay_rmt_frame(int channel, const uint8_t *bytes, size_t len);
++void espplay_i2c_write(int bus, int addr, const uint8_t *bytes, size_t len);
++void espplay_uart_data(int uart, const uint8_t *bytes, size_t len);
++void espplay_log(const char *fmt, ...);
++
++/* TFT (SPI LCD) model: config + dispatch hooks (called from esp32_spi.c and
++ * from the GPIO out path for the DC pin level). */
++void espplay_tft_configure(EspplayBridgeState *s);
++void espplay_touch_configure(EspplayBridgeState *s);
++void espplay_touch_gpio_update(int pin, int level);
++void espplay_touch_input(EspplayBridgeState *s, bool down, uint16_t x, uint16_t y);
++bool espplay_touch_xfer(int bus, uint8_t tx, uint8_t *rx);
++void espplay_tft_gpio_update(int pin, int level);
++bool espplay_spi_slave_exists(int bus);
++void espplay_spi_slave_xfer(int bus, uint8_t byte);
++void espplay_spi_slave_cs(int bus, int level);
++
++/* Peripheral-model queries into bridge state. */
++uint64_t espplay_gpio_input_val(EspplayBridgeState *s);
++uint64_t espplay_gpio_input_mask(EspplayBridgeState *s);
++uint16_t espplay_adc_value(EspplayBridgeState *s, int channel, bool *has);
++
++#endif
+diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
+index ead97f8b8a..5e665b9247 100644
+--- a/include/hw/ssi/esp32_spi.h
++++ b/include/hw/ssi/esp32_spi.h
+@@ -18,6 +18,7 @@ typedef struct Esp32SpiState {
+     qemu_irq cs_gpio[ESP32_SPI_CS_COUNT];
+     int num_cs;
+     SSIBus *spi;
++    int bus_nr; /* espplay: SPI controller index (0..3) for slave dispatch */
+ 
+     uint32_t addr_reg;
+     uint32_t ctrl_reg;
+@@ -30,6 +31,8 @@ typedef struct Esp32SpiState {
+     uint32_t mosi_dlen_reg;
+     uint32_t miso_dlen_reg;
+     uint32_t pin_reg;
++    uint32_t dma_conf, dma_out_link, dma_in_link;
++    bool dma_tx_active, dma_rx_active;
+     uint32_t data_reg[ESP32_SPI_BUF_WORDS];
+ } Esp32SpiState;
+ 
+diff --git a/subprojects/.wraplock b/subprojects/.wraplock
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/subprojects/slirp.wrap b/subprojects/slirp.wrap
+index f367c01da1..bdcc16aa7a 100644
+--- a/subprojects/slirp.wrap
++++ b/subprojects/slirp.wrap
+@@ -1,6 +1,6 @@
+ [wrap-git]
+-url = https://gitlab.freedesktop.org/slirp/libslirp.git
+-revision = dd76415fce457e319d665eb8210d05c5731360ba
++url = https://github.com/deepin-community/libslirp.git
++revision = cbf82f7205852bbd5a86b78709a241285a5ac266
+ 
+ [provide]
+ slirp = libslirp_libdep
+diff --git a/system/cpus.c b/system/cpus.c
+index 1c818ff682..318c64fcb8 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -343,11 +343,14 @@ void cpu_handle_guest_debug(CPUState *cpu)
+         } else {
+             cpu_single_step(cpu, 0);
+         }
+-    } else {
++    } else if (gdbstub_cpu_attached(cpu)) {
+         gdb_set_stop_cpu(cpu);
+         qemu_system_debug_request();
+         cpu->stopped = true;
+     }
++    /* ESP32 Playground: with no debugger attached (firmware-hook
++     * breakpoints, transient CPU states), resume execution instead of
++     * stopping the VM or dereferencing empty gdbstub state. */
+ }
+ 
+ #ifdef CONFIG_LINUX
+-- 
+2.39.5
+

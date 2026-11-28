@@ -1,7 +1,7 @@
 From 8f82313ba9cf09e483b7bac34eed595083f9e4d2 Mon Sep 17 00:00:00 2001
 From: Arena Agent <arena-agent@e2b.local>
 Date: Fri, 27 Nov 2026 10:55:44 +0000
-Subject: [PATCH 3/3] Reset CPU1 per-CPU during full-system reset
+Subject: [PATCH 4/4] Reset CPU1 per-CPU during full-system reset
  (esp32_soc_reset)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

@@ -1,0 +1,94 @@
+From: Arena Agent <arena-agent@e2b.local>
+Date: Mon, 23 Nov 2026 00:00:00 +0000
+Subject: [PATCH] Guard ESP32-S3 crypto devices against missing libgcrypt
+
+ESP32-S3 crypto devices (AES, RSA, HMAC, DS, XTS-AES) chain to parent types
+that depend on libgcrypt (esp_aes.c includes <gcrypt.h>). When libgcrypt is
+unavailable, those types are never registered and QEMU aborts with
+"unknown type 'misc.esp32s3.aes'". All crypto device initialization in
+hw/xtensa/esp32s3.c is now guarded with object_class_by_name() checks,
+matching the existing RSA guard pattern in esp32.c.
+
+This does not change device behavior when libgcrypt is present; it only
+prevents a hard abort when libgcrypt is missing.
+---
+ hw/xtensa/esp32s3.c | 29 +++++++++++++++++++----------
+ 1 file changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 780fee4c1d..32e569af3f 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -762,13 +762,23 @@ static void esp32s3_machine_init(MachineState *machine)
+ 
+     object_initialize_child(OBJECT(ss), "gdma", &ss->gdma, TYPE_ESP32S3_GDMA);
+     object_initialize_child(OBJECT(ss), "sha", &ss->sha, TYPE_ESP32S3_SHA);
+-    object_initialize_child(OBJECT(ss), "aes", &ss->aes, TYPE_ESP32S3_AES);
+-    object_initialize_child(OBJECT(ss), "rsa", &ss->rsa, TYPE_ESP32S3_RSA);
+-    object_initialize_child(OBJECT(ss), "hmac", &ss->hmac, TYPE_ESP32S3_HMAC);
+-    object_initialize_child(OBJECT(ss), "ds", &ss->ds, TYPE_ESP32S3_DS);
++    if (object_class_by_name(TYPE_ESP32S3_AES)) {
++        object_initialize_child(OBJECT(ss), "aes", &ss->aes, TYPE_ESP32S3_AES);
++    }
++    if (object_class_by_name(TYPE_ESP32S3_RSA)) {
++        object_initialize_child(OBJECT(ss), "rsa", &ss->rsa, TYPE_ESP32S3_RSA);
++    }
++    if (object_class_by_name(TYPE_ESP32S3_HMAC)) {
++        object_initialize_child(OBJECT(ss), "hmac", &ss->hmac, TYPE_ESP32S3_HMAC);
++    }
++    if (object_class_by_name(TYPE_ESP32S3_DS)) {
++        object_initialize_child(OBJECT(ss), "ds", &ss->ds, TYPE_ESP32S3_DS);
++    }
+     object_initialize_child(OBJECT(ss), "pms", &ss->pms, TYPE_ESP32S3_PMS);
+ 
+-    object_initialize_child(OBJECT(ss), "xts_aes", &ss->xts_aes, TYPE_ESP32S3_XTS_AES);
++    if (object_class_by_name(TYPE_ESP32S3_XTS_AES)) {
++        object_initialize_child(OBJECT(ss), "xts_aes", &ss->xts_aes, TYPE_ESP32S3_XTS_AES);
++    }
+     object_initialize_child(OBJECT(ss), "timg0", &ss->timg[0], TYPE_ESP32S3_TIMG);
+     object_initialize_child(OBJECT(ss), "timg1", &ss->timg[1], TYPE_ESP32S3_TIMG);
+     object_initialize_child(OBJECT(ss), "systimer", &ss->systimer, TYPE_ESP32S3_SYSTIMER);
+@@ -938,7 +948,7 @@ static void esp32s3_machine_init(MachineState *machine)
+     }
+ 
+     /* AES realization */
+-    {
++    if (object_class_by_name(TYPE_ESP32S3_AES)) {
+         ss->aes.parent.gdma = ESP_GDMA(&ss->gdma);
+         sysbus_realize(SYS_BUS_DEVICE(&ss->aes), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->aes), 0);
+@@ -947,7 +957,7 @@ static void esp32s3_machine_init(MachineState *machine)
+                            qdev_get_gpio_in(intmatrix_dev, ETS_AES_INTR_SOURCE));
+     }
+     /* RSA realization */
+-    {
++    if (object_class_by_name(TYPE_ESP32S3_RSA)) {
+         sysbus_realize(SYS_BUS_DEVICE(&ss->rsa), &error_fatal);
+         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->rsa), 0);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_RSA_BASE, mr, 0);
+@@ -971,7 +981,7 @@ static void esp32s3_machine_init(MachineState *machine)
+ 
+ 
+     /* Digital Signature realization */
+-    {
++    if (object_class_by_name(TYPE_ESP32S3_DS)) {
+         ss->ds.parent.hmac = ESP_HMAC(&ss->hmac);
+         ss->ds.parent.aes = ESP_AES(&ss->aes);
+         ss->ds.parent.rsa = ESP_RSA(&ss->rsa);
+@@ -981,7 +991,7 @@ static void esp32s3_machine_init(MachineState *machine)
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_DIGITAL_SIGNATURE_BASE, mr, 0);
+     }
+     /* XTS-AES realization */
+-    {
++    if (object_class_by_name(TYPE_ESP32S3_XTS_AES)) {
+         ss->xts_aes.efuse = ESP_EFUSE(&ss->efuse);
+         ss->xts_aes.clock = &ss->clock;
+         qdev_realize(DEVICE(&ss->xts_aes), &ss->periph_bus, &error_fatal);
+@@ -1108,7 +1118,6 @@ static ram_addr_t esp32s3_fixup_ram_size(ram_addr_t requested_size)
+ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+-    extern void machine_class_allow_dynamic_sysbus_dev(MachineClass *mc, const char *type);
+     machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
+     mc->desc = "Espressif ESP32S3 machine";
+     mc->init = esp32s3_machine_init;

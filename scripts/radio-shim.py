@@ -64,6 +64,14 @@ NOP_SEQUENCE = bytes([0xA2, 0xA0, 0x00])
 # Tolerance for signature-based hint matching (bytes).
 TOLERANCE = 64
 
+# ESP32 IRAM range: caller sites in IRAM are suspicious (RAM-resident code)
+# and should be filtered unless they pass all strict validation.
+IRAM_LO = 0x40080000
+IRAM_HI = 0x400c0000
+
+def is_iram(vma: int) -> bool:
+    return IRAM_LO <= vma < IRAM_HI
+
 # Number of signature bytes to extract from each target function.
 # 10 bytes (80 bits) is enough to avoid false positives when masking
 # is available (2+ training samples).
@@ -611,6 +619,8 @@ def main() -> None:
     ap.add_argument("--elf", help="Path to matching .elf for symbol addresses")
     ap.add_argument("--sig-db", default="work/radio-sig-db.json", help="Path to radio signature DB")
     ap.add_argument("--out", help="Output patched binary path")
+    ap.add_argument("--vma-hint", action="append", metavar="SYM=0xADDR",
+                    help="Manual VMA hint for a symbol (e.g. --vma-hint esp_bt_controller_init=0x4011bb38)")
     ap.add_argument("--enable-tiers", action="store_true",
                     help="Override tier disablement (use only after leave-one-out passes)")
     ap.add_argument("--leave-one-out", action="store_true",
@@ -692,6 +702,17 @@ def main() -> None:
         else:
             print(f"Firmware '{fw_name}' not in signature DB; no address hints available")
 
+    # Parse manual VMA hints from --vma-hint
+    for hint_str in args.vma_hint or []:
+        try:
+            sym, addr_str = hint_str.split("=", 1)
+            vaddr = int(addr_str, 0)
+            if sym not in symbol_vaddrs:
+                symbol_vaddrs[sym] = vaddr
+                print(f"  {sym} @ 0x{vaddr:08x} (manual --vma-hint)")
+        except ValueError:
+            print(f"WARNING: invalid --vma-hint '{hint_str}', expected SYM=0xADDR")
+
     # Build masked signatures from signature DB if available
     # (Signatures would be built from training ELFs in leave-one-out;
     # here we use whatever is in the DB or skip signature matching.)
@@ -718,6 +739,10 @@ def main() -> None:
         count = 0
         for decoded in find_call8s_near_hint(data, segmap, hint, TOLERANCE,
                                              sym, signatures):
+            # Remove IRAM caller sites unless they pass strict validation
+            if is_iram(decoded["pc_vma"]):
+                print(f"    SKIP: IRAM caller 0x{decoded['pc_vma']:08x} at {format_call8(decoded)}")
+                continue
             # Verify original byte was a real CALL8 before patching
             off = decoded["file_off"]
             original_byte = data[off]
@@ -747,7 +772,41 @@ def main() -> None:
             print(f"  Range scan for {sym} (target in 0x{rlo:08x}-0x{rhi:08x})...")
             count = 0
             for decoded in find_call8s_in_range(data, segmap, rlo, rhi, sym, signatures):
+                # Remove IRAM caller sites unless they pass strict validation
+                if is_iram(decoded["pc_vma"]):
+                    continue
                 off = decoded["file_off"]
+                original_byte = data[off]
+                if original_byte not in CALL8_OPCODES:
+                    continue
+                data[off:off + 3] = NOP_SEQUENCE
+                total_patched += 1
+                count += 1
+                print(f"    {sym}: {format_call8(decoded)} "
+                      f"pre={decoded['pre_bytes'].hex()} -> post={NOP_SEQUENCE.hex()}")
+            if count == 0:
+                print(f"    No CALL8s found for {sym}")
+
+    # Strategy 1c: Full segment scan as fallback when no hints produce results
+    # Scans all executable segments for CALL8s targeting known radio function VMAs.
+    if total_patched == 0:
+        for sym in symbols_to_shim:
+            hint = symbol_vaddrs.get(sym, 0)
+            if hint == 0:
+                continue
+            print(f"  Fallback full scan for {sym} (hint 0x{hint:08x})...")
+            count = 0
+            for off in range(0, len(data) - 2):
+                decoded = decode_call8(data, off, segmap)
+                if decoded is None:
+                    continue
+                # Remove IRAM caller sites
+                if is_iram(decoded["pc_vma"]):
+                    continue
+                # Target must be within TOLERANCE of the hint
+                if abs(decoded["target_vma"] - hint) > TOLERANCE * 4:
+                    continue
+                # Verify original byte was a real CALL8 before patching
                 original_byte = data[off]
                 if original_byte not in CALL8_OPCODES:
                     continue

@@ -49,6 +49,8 @@ cmd_run() {
   local efuse_img=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('efuse',{}).get('image','work/efuse-zeros.bin'))")
   local tft_bus=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('tft',{}).get('bus',''))")
   local tft_dc=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('tft',{}).get('dcPin',''))")
+  local tft_w=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('tft',{}).get('width','240'))")
+  local tft_h=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('tft',{}).get('height','320'))")
   local touch_bus=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('touch',{}).get('bus',''))")
   local touch_cs=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('touch',{}).get('csPin',''))")
   local touch_irq=$(python3 -c "import json; d=json.load(open('$board_json')); print(d.get('touch',{}).get('irqPin',''))")
@@ -84,6 +86,25 @@ cmd_run() {
     fi
   fi
 
+  # Bridge socket server for espplay.bridge device (TFT/touch pass-through).
+  # SLIRP (-netdev user) is broken at runtime in this sandbox; hubport works.
+  local bridge_pid="" bridge_port=56000
+  if [[ -n "$tft_bus" || -n "$touch_bus" ]]; then
+    bridge_port=56000
+    python3 "$ROOT/work/bridge_server.py" "$bridge_port" >/tmp/sim-bridge-$board.log 2>&1 &
+    bridge_pid=$!
+    # Wait for the bridge server to start listening
+    for ((_i=0; _i<50; _i++)); do
+      if grep -q "listening on" /tmp/sim-bridge-$board.log 2>/dev/null; then break; fi
+      sleep 0.1
+    done
+  fi
+
+  local net_arg="-net none"
+  if [[ -n "$tft_bus" || -n "$touch_bus" ]]; then
+    net_arg="-netdev hubport,id=net0,hubid=0"
+  fi
+
   local sd_machine_opts="esp32,sd-spi=on"
   if [[ "$sd_bus" == "2" ]]; then
     sd_machine_opts="$sd_machine_opts,sd-spi-hspi=on"
@@ -94,8 +115,24 @@ cmd_run() {
     -serial "file:$uart_log"
     -drive "file=$run_bin,if=mtd,format=raw"
     -icount "$icount"
-    -net none
+    $net_arg
   )
+
+  # Bridge device: wire board JSON tft/touch pins/buses to QEMU.
+  if [[ -n "$tft_bus" || -n "$touch_bus" ]]; then
+    local bridge_dev="espplay.bridge,chardev=espsock,netdev=net0,cave-addr=0x400A0000"
+    if [[ -n "$tft_bus" ]]; then
+      bridge_dev="$bridge_dev,tft-bus=$tft_bus,tft-dc-pin=${tft_dc:-2},tft-w=${tft_w:-240},tft-h=${tft_h:-320}"
+    fi
+    if [[ -n "$touch_bus" ]]; then
+      bridge_dev="$bridge_dev,touch-bus=$touch_bus,touch-cs-pin=${touch_cs:-33},touch-irq-pin=${touch_irq:-36}"
+    fi
+    args+=(-device "$bridge_dev"
+           -chardev "socket,id=espsock,host=127.0.0.1,port=$bridge_port,server=off")
+    echo "  Bridge:  netdev=hubport tft-bus=$tft_bus touch-bus=$touch_bus chardev=socket:$bridge_port"
+  else
+    echo "  Net:     none (no TFT/touch configured)"
+  fi
 
   # eFuse drive (always attached — auto-generate all-zeros image if missing)
   local efuse_path="$ROOT/$efuse_img"
@@ -107,33 +144,50 @@ cmd_run() {
          -global "driver=nvram.esp32.efuse,property=drive,value=efuse")
   echo "  eFuse:   $efuse_img (all-zeros, auto-attached)"
 
-  # SD card
+  # SD card — seed with incrementing byte pattern only for sd_spi_test,
+  # which reads sector 0 *before* any write and expects 0,1,2,...,255,...
+  # A blank image yields SD_READ_MISMATCH=510 and aborts before CMD24.
+  # Never overwrite an existing image (preserves NVS/FAT across runs).
   local sd_img=""
+  local seed_sd=0
   if [[ -n "$sd_bus" ]]; then
     sd_img="/tmp/sim-sd-$board.img"
-    # sd_spi_test reads sector 0 *before* any write and expects an
-    # incrementing byte pattern (0,1,2,...,255,0,1,...). A blank image
-    # yields SD_READ_MISMATCH=510 and the test aborts before CMD24.
-    # (Re)create with the expected pattern every run so read-verify and
-    # CMD24 write-then-readback are deterministic.
-    python3 -c "
+    local bin_name=$(basename "$bin")
+    if [[ "$bin_name" == "sd_spi_test"* ]] || [[ "$bin_name" == "firmware.bin" && "$(dirname "$bin")" == *"sd_spi_test"* ]]; then
+      seed_sd=1
+    fi
+    if [[ ! -f "$sd_img" ]]; then
+      if [[ "$seed_sd" -eq 1 ]]; then
+        # Create with incrementing pattern for sd_spi_test (reads sector 0 before write)
+        python3 -c "
 size = 64 * 1024 * 1024  # 64 MiB
 pattern = bytes(range(256)) * (size // 256)
 with open('$sd_img', 'wb') as f:
     f.write(pattern)
 "
+        echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img (seeded for sd_spi_test)"
+      else
+        # Create blank image for other tests
+        python3 -c "
+size = 64 * 1024 * 1024  # 64 MiB
+with open('$sd_img', 'wb') as f:
+    f.write(b'\x00' * size)
+"
+        echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img (blank, created)"
+      fi
+    elif [[ "$seed_sd" -eq 1 ]]; then
+      # (Re)seed with incrementing pattern for sd_spi_test
+      python3 -c "
+size = 64 * 1024 * 1024  # 64 MiB
+pattern = bytes(range(256)) * (size // 256)
+with open('$sd_img', 'wb') as f:
+    f.write(pattern)
+"
+      echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img (re-seeded for sd_spi_test)"
+    else
+      echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img (existing, preserved)"
+    fi
     args+=(-drive "file=$sd_img,if=sd,format=raw")
-    echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img (incrementing byte pattern)"
-  fi
-
-  # TFT
-  if [[ -n "$tft_bus" ]]; then
-    echo "  TFT:     bus=$tft_bus dc=$tft_dc"
-  fi
-
-  # Touch
-  if [[ -n "$touch_bus" ]]; then
-    echo "  Touch:   bus=$touch_bus cs=$touch_cs irq=$touch_irq"
   fi
 
   echo
@@ -176,6 +230,12 @@ with open('$sd_img', 'wb') as f:
   # Stop QEMU
   kill $qemu_pid 2>/dev/null || true
   wait $qemu_pid 2>/dev/null || true
+
+  # Stop bridge server if started
+  if [[ -n "$bridge_pid" ]]; then
+    kill $bridge_pid 2>/dev/null || true
+    wait $bridge_pid 2>/dev/null || true
+  fi
 
   echo
   echo "=== UART Output ==="

@@ -125,7 +125,7 @@ export class QemuSession extends EventEmitter {
       ] : []),
       "-icount", String(Math.max(1, Math.min(this.cfg.icount ?? 3, 10))), // QEMU esp32 icount shift max = 10
       "-chardev", `socket,id=espsock,host=127.0.0.1,port=${port},server=off`,
-      "-netdev", "user,id=net0",
+      "-netdev", "hubport,id=net0,hubid=0",
       "-device", `espplay.bridge,chardev=espsock,netdev=net0,cave-addr=${CAVE[machine]}` +
         (this.cfg.touch ? `,touch-bus=${this.cfg.touch.bus},touch-cs-pin=${this.cfg.touch.csPin ?? 33},touch-irq-pin=${this.cfg.touch.irqPin ?? 36}` : "") +
         (this.cfg.elf ? `,elf=${resolve(this.cfg.elf)}` : "") +

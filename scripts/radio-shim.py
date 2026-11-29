@@ -59,7 +59,10 @@ CALL8_OPCODES = frozenset({0x25, 0x65, 0xa5, 0xe5})
 ENTRY_BYTE = 0x36
 
 # NOP sequence: MOVI a2, 0 — benign 3-byte NOP that preserves instruction length.
+# Returns ESP_OK (0). Use NOP_ERR variant to return ESP_FAIL (1) so callers
+# abort gracefully instead of hitting NULL mutex handles.
 NOP_SEQUENCE = bytes([0xA2, 0xA0, 0x00])
+NOP_SEQUENCE_ERR = bytes([0xA2, 0xA0, 0x01])
 
 # Tolerance for signature-based hint matching (bytes).
 TOLERANCE = 64
@@ -311,7 +314,10 @@ def find_call8s_in_range(data: bytes, segmap, target_lo: int, target_hi: int,
 def shim_symbols_for_tier(tier: str) -> list[str]:
     syms: list[str] = []
     if tier in ("ble", "both"):
-        syms.extend(["esp_bt_controller_init", "esp_bt_controller_enable", "nimble_port_init"])
+        syms.extend(["esp_bt_controller_init", "esp_bt_controller_enable"])
+        # nimble_port_init is intentionally NOT shimmed: it initializes
+        # FreeRTOS mutexes that the NimBLE host needs. NOP-ing it causes
+        # npl_freertos_mutex_pend assert → SW_RESET → boot loop.
     if tier in ("wifi", "both"):
         syms.extend(["esp_wifi_init", "esp_wifi_init_internal"])
     return syms
@@ -735,6 +741,9 @@ def main() -> None:
 
     # Strategy 1: Direct CALL8 address scan (VMA-aware, boundary-verified, strict validation)
     for sym, hint in symbol_vaddrs.items():
+        # esp_bt_controller_init returns ESP_FAIL so nimble_port_init aborts
+        # gracefully instead of hitting NULL mutex handles.
+        nop_seq = NOP_SEQUENCE_ERR if sym == "esp_bt_controller_init" else NOP_SEQUENCE
         print(f"  Scanning for CALL8s targeting {sym} @ 0x{hint:08x} (±{TOLERANCE})...")
         count = 0
         for decoded in find_call8s_near_hint(data, segmap, hint, TOLERANCE,
@@ -749,11 +758,11 @@ def main() -> None:
             if original_byte not in CALL8_OPCODES:
                 print(f"    SKIP: original byte 0x{original_byte:02x} at {format_call8(decoded)} is not a real CALL8")
                 continue
-            data[off:off + 3] = NOP_SEQUENCE
+            data[off:off + 3] = nop_seq
             total_patched += 1
             count += 1
             print(f"    {sym}: {format_call8(decoded)} "
-                  f"pre={decoded['pre_bytes'].hex()} -> post={NOP_SEQUENCE.hex()} "
+                  f"pre={decoded['pre_bytes'].hex()} -> post={nop_seq.hex()} "
                   f"(diff={decoded['target_vma']-hint:+d})")
         if count == 0:
             print(f"    No validated CALL8s found for {sym}")
@@ -779,11 +788,12 @@ def main() -> None:
                 original_byte = data[off]
                 if original_byte not in CALL8_OPCODES:
                     continue
-                data[off:off + 3] = NOP_SEQUENCE
+                nop_seq = NOP_SEQUENCE_ERR if sym == "esp_bt_controller_init" else NOP_SEQUENCE
+                data[off:off + 3] = nop_seq
                 total_patched += 1
                 count += 1
                 print(f"    {sym}: {format_call8(decoded)} "
-                      f"pre={decoded['pre_bytes'].hex()} -> post={NOP_SEQUENCE.hex()}")
+                      f"pre={decoded['pre_bytes'].hex()} -> post={nop_seq.hex()}")
             if count == 0:
                 print(f"    No CALL8s found for {sym}")
 
@@ -810,11 +820,12 @@ def main() -> None:
                 original_byte = data[off]
                 if original_byte not in CALL8_OPCODES:
                     continue
-                data[off:off + 3] = NOP_SEQUENCE
+                nop_seq = NOP_SEQUENCE_ERR if sym == "esp_bt_controller_init" else NOP_SEQUENCE
+                data[off:off + 3] = nop_seq
                 total_patched += 1
                 count += 1
                 print(f"    {sym}: {format_call8(decoded)} "
-                      f"pre={decoded['pre_bytes'].hex()} -> post={NOP_SEQUENCE.hex()}")
+                      f"pre={decoded['pre_bytes'].hex()} -> post={nop_seq.hex()}")
             if count == 0:
                 print(f"    No CALL8s found for {sym}")
 

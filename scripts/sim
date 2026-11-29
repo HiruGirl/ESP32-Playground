@@ -111,17 +111,19 @@ cmd_run() {
   local sd_img=""
   if [[ -n "$sd_bus" ]]; then
     sd_img="/tmp/sim-sd-$board.img"
-    if [[ ! -f "$sd_img" ]]; then
-      # Create a blank FAT image if none exists
-      python3 -c "
-import struct
+    # sd_spi_test reads sector 0 *before* any write and expects an
+    # incrementing byte pattern (0,1,2,...,255,0,1,...). A blank image
+    # yields SD_READ_MISMATCH=510 and the test aborts before CMD24.
+    # (Re)create with the expected pattern every run so read-verify and
+    # CMD24 write-then-readback are deterministic.
+    python3 -c "
 size = 64 * 1024 * 1024  # 64 MiB
+pattern = bytes(range(256)) * (size // 256)
 with open('$sd_img', 'wb') as f:
-    f.write(b'\x00' * size)
+    f.write(pattern)
 "
-    fi
     args+=(-drive "file=$sd_img,if=sd,format=raw")
-    echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img"
+    echo "  SD:      bus=$sd_bus cs=$sd_cs image=$sd_img (incrementing byte pattern)"
   fi
 
   # TFT

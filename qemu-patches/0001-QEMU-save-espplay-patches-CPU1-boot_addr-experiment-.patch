@@ -1,4 +1,4 @@
-From 1b75d0fd5100b369fba02fad165ce73ce033948a Mon Sep 17 00:00:00 2001
+From bc5c593223d4d469a3767d71cb36b7e8aa7222f7 Mon Sep 17 00:00:00 2001
 From: Arena Agent <arena-agent@e2b.local>
 Date: Wed, 25 Nov 2026 17:23:10 +0000
 Subject: [PATCH 1/4] QEMU: save espplay patches + CPU1 boot_addr experiment

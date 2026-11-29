@@ -1,4 +1,4 @@
-From 55443254372a72f78dc2c30e6b7a4947ebac22fd Mon Sep 17 00:00:00 2001
+From bb5accc213697cd513e2f7222a2ab33c50621db9 Mon Sep 17 00:00:00 2001
 From: Arena Agent <arena-agent@e2b.local>
 Date: Fri, 27 Nov 2026 10:20:41 +0000
 Subject: [PATCH 3/4] Add CPU0 per-CPU reset to match CPU1 handling

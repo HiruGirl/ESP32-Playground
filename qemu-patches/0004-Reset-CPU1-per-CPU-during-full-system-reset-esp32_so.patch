@@ -1,4 +1,4 @@
-From 8f82313ba9cf09e483b7bac34eed595083f9e4d2 Mon Sep 17 00:00:00 2001
+From 67f44c6e775790cc1bfe7fb02cd3f7ec3cadec6b Mon Sep 17 00:00:00 2001
 From: Arena Agent <arena-agent@e2b.local>
 Date: Fri, 27 Nov 2026 10:55:44 +0000
 Subject: [PATCH 4/4] Reset CPU1 per-CPU during full-system reset

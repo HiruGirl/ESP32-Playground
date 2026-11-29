@@ -1,4 +1,4 @@
-From 3f946e7fd199e1790042306f923ab3ee114fc650 Mon Sep 17 00:00:00 2001
+From 9dc73dfe37e9d2669948c2dc9bb070228028a171 Mon Sep 17 00:00:00 2001
 From: Arena Agent <arena-agent@e2b.local>
 Date: Thu, 26 Nov 2026 11:17:44 +0000
 Subject: [PATCH 2/4] Fix CPU1 per-CPU reset to start from ROM reset vector

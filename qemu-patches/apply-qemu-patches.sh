@@ -2,11 +2,11 @@
 # apply-qemu-patches.sh
 #
 # Apply all QEMU patches in this directory to a clean checkout of the pinned
-# upstream Espressif QEMU commit (1b75d0fd51).
+# upstream Espressif QEMU commit (093b0c343e).
 #
 # Usage:
 #   cd work/espressif-qemu
-#   git checkout 1b75d0fd51
+#   git checkout 093b0c343e
 #   ../../qemu-patches/apply-qemu-patches.sh
 #
 set -euo pipefail
@@ -21,7 +21,7 @@ if [[ ! -f meson.build ]] || [[ ! -d hw/xtensa ]]; then
 fi
 
 # Verify we're at the pinned commit
-PINNED="1b75d0fd51"
+PINNED="093b0c343e"
 CURRENT=$(git rev-parse --short HEAD 2>/dev/null || true)
 if [[ "$CURRENT" != "$PINNED"* ]]; then
   echo "WARNING: expected to be at commit $PINNED, but HEAD is $CURRENT" >&2

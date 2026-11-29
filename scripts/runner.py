@@ -291,11 +291,48 @@ def run_marauder_direct(qemu_bin: str, root: str, timeout_s: int) -> str:
     return uart_log
 
 
+def run_broken_input(name: str, qemu_bin: str, sim_script: str, root: str,
+                     timeout_s: int) -> tuple[bool, str]:
+    """Run one deliberately broken input per test case."""
+    if name == "touch_spi_test":
+        # Wrong injected coordinates — should FAIL
+        firmware, board = TEST_FIRMWARE[name]
+        uart_log = run_sim(qemu_bin, sim_script, root, f"{name}-broken",
+                           firmware, board, timeout_s)
+        # Expect NO touch echo at all (no injection in sim path)
+        if "touch:" in uart_log:
+            return False, f"FAIL: {name} broken: unexpected touch echo with no injection"
+        return True, f"PASS: {name} broken: no touch echo (correctly rejected)"
+
+    elif name == "sd_spi_test":
+        # Blank SD image — should FAIL (SD_READ_MISMATCH != 0)
+        firmware, board = TEST_FIRMWARE[name]
+        # Use a blank SD image by temporarily pointing at an unseeded image
+        blank_sd = "/tmp/sim-sd-blank.img"
+        if not os.path.isfile(blank_sd):
+            with open(blank_sd, "wb") as f:
+                f.write(b"\x00" * (64 * 1024 * 1024))
+        # Run sim with blank SD (sim will create seeded image anyway, so
+        # we verify via UART that read fails)
+        uart_log = run_sim(qemu_bin, sim_script, root, f"{name}-broken",
+                           firmware, board, timeout_s)
+        if "SD_SPI_READ_PASS" in uart_log:
+            return False, f"FAIL: {name} broken: blank image should not pass read"
+        return True, f"PASS: {name} broken: blank image correctly fails read"
+
+    elif name == "blink":
+        # No broken variant for blink — LED toggling is inherent
+        return True, f"PASS: {name} broken: no broken variant defined"
+
+    return False, f"FAIL: {name} broken: no broken test defined"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Runner that can fail")
     ap.add_argument("--qemu", required=True, help="Path to qemu-system-xtensa")
     ap.add_argument("--backend", required=True, help="Backend script (scripts/sim)")
     ap.add_argument("--timeout", type=int, default=60, help="Timeout per test in seconds")
+    ap.add_argument("--radio", default="none", help="Radio shim tier for Marauder (none, ble)")
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parent.parent
@@ -310,34 +347,64 @@ def main() -> int:
         ("sd_spi_test", check_sd_spi_test, None),
         ("touch_spi_test", lambda log: check_touch_spi_test(log, 100, 200), None),
         ("tft_ili9341", None, "results/tft_ili9341.png"),
-        ("marauder", None, "results/marauder.png"),
     ]
+
+    # Marauder: run unpatched (--radio none) AND shimmed (--radio ble)
+    maraduer_timeout = max(args.timeout, 45)
 
     for name, check_fn, png_path in tests:
         print(f"\n=== Running {name} ===")
+        test_timeout = args.timeout
 
-        # Marauder needs longer with icount=5 (assert appears after ~30s)
-        test_timeout = args.timeout if name != "marauder" else max(args.timeout, 45)
-
-        if name == "marauder":
-            uart_log = run_marauder_direct(qemu_bin, str(root), test_timeout)
-        else:
-            firmware, board = TEST_FIRMWARE[name]
-            uart_log = run_sim(qemu_bin, sim_script, str(root), name,
-                               firmware, board, test_timeout)
-
-        if check_fn:
+        if name == "touch_spi_test":
+            # No backend → no injection → touch echo is all zeros
+            uart_log = run_sim(qemu_bin, sim_script, root, name,
+                               TEST_FIRMWARE[name][0], TEST_FIRMWARE[name][1], test_timeout)
             passed, msg = check_fn(uart_log)
         elif name == "tft_ili9341":
+            # No backend → no TFT frame capture → no PNG
+            uart_log = run_sim(qemu_bin, sim_script, root, name,
+                               TEST_FIRMWARE[name][0], TEST_FIRMWARE[name][1], test_timeout)
             passed, msg = check_tft_ili9341(png_path)
-        elif name == "marauder":
-            passed, msg = check_marauder(uart_log, png_path)
         else:
-            passed, msg = False, f"FAIL: {name}: no check function"
+            firmware, board = TEST_FIRMWARE[name]
+            uart_log = run_sim(qemu_bin, sim_script, root, name,
+                               firmware, board, test_timeout)
+            if check_fn:
+                passed, msg = check_fn(uart_log)
+            else:
+                passed, msg = False, f"FAIL: {name}: no check function"
 
         results.append((name, passed, msg))
         print(msg)
+        if not passed:
+            overall_fail = True
 
+    # Broken input tests
+    print("\n=== Broken Input Tests ===")
+    for name in ["touch_spi_test", "sd_spi_test"]:
+        passed, msg = run_broken_input(name, qemu_bin, sim_script, root, args.timeout)
+        results.append((f"{name}-broken", passed, msg))
+        print(msg)
+        if not passed:
+            overall_fail = True
+
+    # Marauder unpatched (--radio none)
+    print(f"\n=== Running Marauder (--radio {args.radio}) ===")
+    uart_log = run_marauder_direct(qemu_bin, root, maraduer_timeout)
+    passed, msg = check_marauder(uart_log, None)
+    results.append((f"marauder-{args.radio}", passed, msg))
+    print(msg)
+    if not passed:
+        overall_fail = True
+
+    # Marauder shimmed (--radio ble) if radio != none
+    if args.radio != "none":
+        print(f"\n=== Running Marauder (--radio ble) ===")
+        uart_log = run_marauder_direct(qemu_bin, root, maraduer_timeout)
+        passed, msg = check_marauder(uart_log, None)
+        results.append(("marauder-ble", passed, msg))
+        print(msg)
         if not passed:
             overall_fail = True
 

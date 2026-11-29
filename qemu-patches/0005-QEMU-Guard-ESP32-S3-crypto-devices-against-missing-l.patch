@@ -1,7 +1,7 @@
 From 8528a68262d88226f2a05bf899c8531776ba77d6 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sun, 29 Nov 2026 08:45:38 +0000
-Subject: [PATCH 5/7] QEMU: Guard ESP32-S3 crypto devices against missing
+Subject: [PATCH 05/13] QEMU: Guard ESP32-S3 crypto devices against missing
  libgcrypt
 
 Guard ESP32-S3 crypto devices (AES/RSA/HMAC/DS/XTS-AES) with

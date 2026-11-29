@@ -1,7 +1,7 @@
 From 05fbbe4491fb50e389cf3d28c96aa46504caef20 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sun, 29 Nov 2026 08:45:42 +0000
-Subject: [PATCH 7/7] QEMU: Fix ESP32 TIMG watchdog disabled by default
+Subject: [PATCH 07/13] QEMU: Fix ESP32 TIMG watchdog disabled by default
 
 Change wdt_disable property default from true to false so the watchdog
 timer actually runs when the guest firmware enables it.

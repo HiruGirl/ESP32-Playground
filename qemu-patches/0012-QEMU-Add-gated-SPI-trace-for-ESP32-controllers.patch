@@ -1,0 +1,31 @@
+From afa6bf8389689afb580473096863aaa863a9ddc5 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 10:57:34 +0000
+Subject: [PATCH 12/13] QEMU: Add gated SPI trace for ESP32 controllers
+
+Add ESP_SPI_TRACE env-var-gated tracing to esp32_spi_write(), logging
+bus number, register address, value, and size for every MMIO write.
+Disabled by default; enables debugging of SD/SPI transactions without
+changing device behavior when the env var is unset.
+---
+ hw/ssi/esp32_spi.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
+index 1f9583f465..5ef8b501d4 100644
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -104,6 +104,10 @@ static void esp32_spi_write(void *opaque, hwaddr addr,
+                        uint64_t value, unsigned int size)
+ {
+     Esp32SpiState *s = ESP32_SPI(opaque);
++    if (getenv("ESP_SPI_TRACE")) {
++        fprintf(stderr, "[SPI_TRACE] bus=%d addr=0x%04x value=0x%08llx size=%u\n",
++                s->bus_nr, (uint32_t)addr, (unsigned long long)value, size);
++    }
+     switch (addr) {
+     case A_SPI_W0 ... A_SPI_W0 + (ESP32_SPI_BUF_WORDS - 1) * sizeof(uint32_t):
+         s->data_reg[(addr - A_SPI_W0) / sizeof(uint32_t)] = value;
+-- 
+2.39.5
+

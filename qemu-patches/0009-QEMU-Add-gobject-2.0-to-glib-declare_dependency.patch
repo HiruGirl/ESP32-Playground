@@ -1,0 +1,29 @@
+From d618f239c433b1c0b2e34fbf209b311178204ed1 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 10:57:22 +0000
+Subject: [PATCH 09/13] QEMU: Add gobject-2.0 to glib declare_dependency
+
+The glib declare_dependency was missing gobject-2.0, causing undefined
+references to g_type_check_instance_cast at link time. This is a build
+workaround only; it does not change any device behavior.
+---
+ meson.build | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/meson.build b/meson.build
+index 9ad15d5962..745241f9f5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1032,7 +1032,8 @@ if not cc.compiles('''
+         to the right pkg-config files for your build target.''')
+ endif
+ 
+-glib = declare_dependency(dependencies: [glib_pc, gmodule],
++gobject_pc = dependency('gobject-2.0', version: glib_req_ver, method: 'pkg-config')
++glib = declare_dependency(dependencies: [glib_pc, gmodule, gobject_pc],
+                           compile_args: glib_cflags,
+                           version: glib_pc.version())
+ 
+-- 
+2.39.5
+

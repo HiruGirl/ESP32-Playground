@@ -1,7 +1,7 @@
 From b1e1970d78efcf0dedab5557900562371eb9e4cb Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sun, 29 Nov 2026 08:45:35 +0000
-Subject: [PATCH 4/7] QEMU: Reset CPU1 per-CPU during full-system reset
+Subject: [PATCH 04/13] QEMU: Reset CPU1 per-CPU during full-system reset
 
 esp32_soc_reset now resets CPU1 via the same per-CPU path (PC = ROM reset
 vector, DPORT stall state). Previously CPU1 was only delegated to a comment

@@ -1,7 +1,7 @@
 From 358cc89271e5ca7c08db7d99cae1a5d20bcb8126 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sun, 29 Nov 2026 08:45:33 +0000
-Subject: [PATCH 3/7] QEMU: Add CPU0 per-CPU reset to match CPU1 handling
+Subject: [PATCH 03/13] QEMU: Add CPU0 per-CPU reset to match CPU1 handling
 
 Handle CPU0 per-CPU reset via the same GPIO path as CPU1, instead of
 qemu_system_reset_request which reset the entire system.

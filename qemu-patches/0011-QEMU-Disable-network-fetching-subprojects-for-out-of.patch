@@ -1,0 +1,293 @@
+From 4938be930aff5b0537f2e4c7031c63df978a31ab Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 10:57:31 +0000
+Subject: [PATCH 11/13] QEMU: Disable network-fetching subprojects for
+ out-of-tree build
+
+Remove .wrap files for subprojects that require network fetches (dtc,
+keycodemapdb, berkeley-softfloat-3, berkeley-testfloat-3, slirp,
+libblkio, libvfio-user, rust crates) and remove the defines option
+from tests/fp/meson.build. Stub subprojects provide minimal headers.
+This is a build workaround only; it does not change any device behavior.
+---
+ subprojects/arbitrary-int-1-rs.wrap         | 7 -------
+ subprojects/berkeley-softfloat-3.wrap       | 5 -----
+ subprojects/berkeley-testfloat-3.wrap       | 5 -----
+ subprojects/bilge-0.2-rs.wrap               | 7 -------
+ subprojects/bilge-impl-0.2-rs.wrap          | 8 --------
+ subprojects/dtc.wrap                        | 4 ----
+ subprojects/either-1-rs.wrap                | 7 -------
+ subprojects/itertools-0.11-rs.wrap          | 7 -------
+ subprojects/keycodemapdb.wrap               | 4 ----
+ subprojects/libblkio.wrap                   | 6 ------
+ subprojects/libvfio-user.wrap               | 4 ----
+ subprojects/proc-macro-error-1-rs.wrap      | 7 -------
+ subprojects/proc-macro-error-attr-1-rs.wrap | 7 -------
+ subprojects/proc-macro2-1-rs.wrap           | 7 -------
+ subprojects/quote-1-rs.wrap                 | 7 -------
+ subprojects/slirp.wrap                      | 6 ------
+ subprojects/syn-2-rs.wrap                   | 7 -------
+ subprojects/unicode-ident-1-rs.wrap         | 7 -------
+ tests/fp/meson.build                        | 6 ++----
+ 19 files changed, 2 insertions(+), 116 deletions(-)
+ delete mode 100644 subprojects/arbitrary-int-1-rs.wrap
+ delete mode 100644 subprojects/berkeley-softfloat-3.wrap
+ delete mode 100644 subprojects/berkeley-testfloat-3.wrap
+ delete mode 100644 subprojects/bilge-0.2-rs.wrap
+ delete mode 100644 subprojects/bilge-impl-0.2-rs.wrap
+ delete mode 100644 subprojects/dtc.wrap
+ delete mode 100644 subprojects/either-1-rs.wrap
+ delete mode 100644 subprojects/itertools-0.11-rs.wrap
+ delete mode 100644 subprojects/keycodemapdb.wrap
+ delete mode 100644 subprojects/libblkio.wrap
+ delete mode 100644 subprojects/libvfio-user.wrap
+ delete mode 100644 subprojects/proc-macro-error-1-rs.wrap
+ delete mode 100644 subprojects/proc-macro-error-attr-1-rs.wrap
+ delete mode 100644 subprojects/proc-macro2-1-rs.wrap
+ delete mode 100644 subprojects/quote-1-rs.wrap
+ delete mode 100644 subprojects/slirp.wrap
+ delete mode 100644 subprojects/syn-2-rs.wrap
+ delete mode 100644 subprojects/unicode-ident-1-rs.wrap
+
+diff --git a/subprojects/arbitrary-int-1-rs.wrap b/subprojects/arbitrary-int-1-rs.wrap
+deleted file mode 100644
+index e580538a87..0000000000
+--- a/subprojects/arbitrary-int-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = arbitrary-int-1.2.7
+-source_url = https://crates.io/api/v1/crates/arbitrary-int/1.2.7/download
+-source_filename = arbitrary-int-1.2.7.tar.gz
+-source_hash = c84fc003e338a6f69fbd4f7fe9f92b535ff13e9af8997f3b14b6ddff8b1df46d
+-#method = cargo
+-patch_directory = arbitrary-int-1-rs
+diff --git a/subprojects/berkeley-softfloat-3.wrap b/subprojects/berkeley-softfloat-3.wrap
+deleted file mode 100644
+index c3e356d42f..0000000000
+--- a/subprojects/berkeley-softfloat-3.wrap
++++ /dev/null
+@@ -1,5 +0,0 @@
+-[wrap-git]
+-url = https://gitlab.com/qemu-project/berkeley-softfloat-3.git
+-revision = b64af41c3276f97f0e181920400ee056b9c88037
+-patch_directory = berkeley-softfloat-3
+-depth = 1
+diff --git a/subprojects/berkeley-testfloat-3.wrap b/subprojects/berkeley-testfloat-3.wrap
+deleted file mode 100644
+index b8b12e7629..0000000000
+--- a/subprojects/berkeley-testfloat-3.wrap
++++ /dev/null
+@@ -1,5 +0,0 @@
+-[wrap-git]
+-url = https://gitlab.com/qemu-project/berkeley-testfloat-3.git
+-revision = e7af9751d9f9fd3b47911f51a5cfd08af256a9ab
+-patch_directory = berkeley-testfloat-3
+-depth = 1
+diff --git a/subprojects/bilge-0.2-rs.wrap b/subprojects/bilge-0.2-rs.wrap
+deleted file mode 100644
+index 7a4339d298..0000000000
+--- a/subprojects/bilge-0.2-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = bilge-0.2.0
+-source_url = https://crates.io/api/v1/crates/bilge/0.2.0/download
+-source_filename = bilge-0.2.0.tar.gz
+-source_hash = dc707ed8ebf81de5cd6c7f48f54b4c8621760926cdf35a57000747c512e67b57
+-#method = cargo
+-patch_directory = bilge-0.2-rs
+diff --git a/subprojects/bilge-impl-0.2-rs.wrap b/subprojects/bilge-impl-0.2-rs.wrap
+deleted file mode 100644
+index b24c34a904..0000000000
+--- a/subprojects/bilge-impl-0.2-rs.wrap
++++ /dev/null
+@@ -1,8 +0,0 @@
+-[wrap-file]
+-directory = bilge-impl-0.2.0
+-source_url = https://crates.io/api/v1/crates/bilge-impl/0.2.0/download
+-source_filename = bilge-impl-0.2.0.tar.gz
+-source_hash = feb11e002038ad243af39c2068c8a72bcf147acf05025dcdb916fcc000adb2d8
+-#method = cargo
+-patch_directory = bilge-impl-0.2-rs
+-diff_files = bilge-impl-1.63.0.patch
+diff --git a/subprojects/dtc.wrap b/subprojects/dtc.wrap
+deleted file mode 100644
+index d1bc9174e9..0000000000
+--- a/subprojects/dtc.wrap
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[wrap-git]
+-url = https://gitlab.com/qemu-project/dtc.git
+-revision = b6910bec11614980a21e46fbccc35934b671bd81
+-depth = 1
+diff --git a/subprojects/either-1-rs.wrap b/subprojects/either-1-rs.wrap
+deleted file mode 100644
+index 6046712036..0000000000
+--- a/subprojects/either-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = either-1.12.0
+-source_url = https://crates.io/api/v1/crates/either/1.12.0/download
+-source_filename = either-1.12.0.tar.gz
+-source_hash = 3dca9240753cf90908d7e4aac30f630662b02aebaa1b58a3cadabdb23385b58b
+-#method = cargo
+-patch_directory = either-1-rs
+diff --git a/subprojects/itertools-0.11-rs.wrap b/subprojects/itertools-0.11-rs.wrap
+deleted file mode 100644
+index 66b05252cd..0000000000
+--- a/subprojects/itertools-0.11-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = itertools-0.11.0
+-source_url = https://crates.io/api/v1/crates/itertools/0.11.0/download
+-source_filename = itertools-0.11.0.tar.gz
+-source_hash = b1c173a5686ce8bfa551b3563d0c2170bf24ca44da99c7ca4bfdab5418c3fe57
+-#method = cargo
+-patch_directory = itertools-0.11-rs
+diff --git a/subprojects/keycodemapdb.wrap b/subprojects/keycodemapdb.wrap
+deleted file mode 100644
+index dda7b0e571..0000000000
+--- a/subprojects/keycodemapdb.wrap
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[wrap-git]
+-url = https://gitlab.com/qemu-project/keycodemapdb.git
+-revision = f5772a62ec52591ff6870b7e8ef32482371f22c6
+-depth = 1
+diff --git a/subprojects/libblkio.wrap b/subprojects/libblkio.wrap
+deleted file mode 100644
+index f77af72210..0000000000
+--- a/subprojects/libblkio.wrap
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[wrap-git]
+-url = https://gitlab.com/libblkio/libblkio
+-revision = f84cc963a444e4cb34813b2dcfc5bf8526947dc0
+-
+-[provide]
+-blkio = libblkio_dep
+diff --git a/subprojects/libvfio-user.wrap b/subprojects/libvfio-user.wrap
+deleted file mode 100644
+index 416955ca45..0000000000
+--- a/subprojects/libvfio-user.wrap
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[wrap-git]
+-url = https://gitlab.com/qemu-project/libvfio-user.git
+-revision = 0b28d205572c80b568a1003db2c8f37ca333e4d7
+-depth = 1
+diff --git a/subprojects/proc-macro-error-1-rs.wrap b/subprojects/proc-macro-error-1-rs.wrap
+deleted file mode 100644
+index b7db03b06a..0000000000
+--- a/subprojects/proc-macro-error-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = proc-macro-error-1.0.4
+-source_url = https://crates.io/api/v1/crates/proc-macro-error/1.0.4/download
+-source_filename = proc-macro-error-1.0.4.tar.gz
+-source_hash = da25490ff9892aab3fcf7c36f08cfb902dd3e71ca0f9f9517bea02a73a5ce38c
+-#method = cargo
+-patch_directory = proc-macro-error-1-rs
+diff --git a/subprojects/proc-macro-error-attr-1-rs.wrap b/subprojects/proc-macro-error-attr-1-rs.wrap
+deleted file mode 100644
+index d13d8a239a..0000000000
+--- a/subprojects/proc-macro-error-attr-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = proc-macro-error-attr-1.0.4
+-source_url = https://crates.io/api/v1/crates/proc-macro-error-attr/1.0.4/download
+-source_filename = proc-macro-error-attr-1.0.4.tar.gz
+-source_hash = a1be40180e52ecc98ad80b184934baf3d0d29f979574e439af5a55274b35f869
+-#method = cargo
+-patch_directory = proc-macro-error-attr-1-rs
+diff --git a/subprojects/proc-macro2-1-rs.wrap b/subprojects/proc-macro2-1-rs.wrap
+deleted file mode 100644
+index 7053e2c013..0000000000
+--- a/subprojects/proc-macro2-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = proc-macro2-1.0.84
+-source_url = https://crates.io/api/v1/crates/proc-macro2/1.0.84/download
+-source_filename = proc-macro2-1.0.84.0.tar.gz
+-source_hash = ec96c6a92621310b51366f1e28d05ef11489516e93be030060e5fc12024a49d6
+-#method = cargo
+-patch_directory = proc-macro2-1-rs
+diff --git a/subprojects/quote-1-rs.wrap b/subprojects/quote-1-rs.wrap
+deleted file mode 100644
+index 6e7ea69049..0000000000
+--- a/subprojects/quote-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = quote-1.0.36
+-source_url = https://crates.io/api/v1/crates/quote/1.0.36/download
+-source_filename = quote-1.0.36.0.tar.gz
+-source_hash = 0fa76aaf39101c457836aec0ce2316dbdc3ab723cdda1c6bd4e6ad4208acaca7
+-#method = cargo
+-patch_directory = quote-1-rs
+diff --git a/subprojects/slirp.wrap b/subprojects/slirp.wrap
+deleted file mode 100644
+index bdcc16aa7a..0000000000
+--- a/subprojects/slirp.wrap
++++ /dev/null
+@@ -1,6 +0,0 @@
+-[wrap-git]
+-url = https://github.com/deepin-community/libslirp.git
+-revision = cbf82f7205852bbd5a86b78709a241285a5ac266
+-
+-[provide]
+-slirp = libslirp_libdep
+diff --git a/subprojects/syn-2-rs.wrap b/subprojects/syn-2-rs.wrap
+deleted file mode 100644
+index 13ffdac3c3..0000000000
+--- a/subprojects/syn-2-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = syn-2.0.66
+-source_url = https://crates.io/api/v1/crates/syn/2.0.66/download
+-source_filename = syn-2.0.66.0.tar.gz
+-source_hash = c42f3f41a2de00b01c0aaad383c5a45241efc8b2d1eda5661812fda5f3cdcff5
+-#method = cargo
+-patch_directory = syn-2-rs
+diff --git a/subprojects/unicode-ident-1-rs.wrap b/subprojects/unicode-ident-1-rs.wrap
+deleted file mode 100644
+index 4609f96ed9..0000000000
+--- a/subprojects/unicode-ident-1-rs.wrap
++++ /dev/null
+@@ -1,7 +0,0 @@
+-[wrap-file]
+-directory = unicode-ident-1.0.12
+-source_url = https://crates.io/api/v1/crates/unicode-ident/1.0.12/download
+-source_filename = unicode-ident-1.0.12.tar.gz
+-source_hash = 3354b9ac3fae1ff6755cb6db53683adb661634f67557942dea4facebec0fee4b
+-#method = cargo
+-patch_directory = unicode-ident-1-rs
+diff --git a/tests/fp/meson.build b/tests/fp/meson.build
+index 9059a24752..0f335fd8ae 100644
+--- a/tests/fp/meson.build
++++ b/tests/fp/meson.build
+@@ -35,12 +35,10 @@ tfcflags = [
+   '-DLONG_DOUBLE_IS_EXTFLOAT80',
+ ]
+ 
+-libsoftfloat_proj = subproject('berkeley-softfloat-3', required: true,
+-    default_options: 'defines=' + ','.join(sfcflags))
++libsoftfloat_proj = subproject('berkeley-softfloat-3', required: true)
+ libsoftfloat = libsoftfloat_proj.get_variable('libsoftfloat_dep')
+ 
+-libtestfloat_proj = subproject('berkeley-testfloat-3', required: true,
+-    default_options: 'defines=' + ','.join(tfcflags))
++libtestfloat_proj = subproject('berkeley-testfloat-3', required: true)
+ libtestfloat = libtestfloat_proj.get_variable('libtestfloat_dep')
+ libslowfloat = libtestfloat_proj.get_variable('libslowfloat_dep')
+ 
+-- 
+2.39.5
+

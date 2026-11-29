@@ -1,0 +1,28 @@
+From 740ad8cb5888ad71583c65bfeb4d7a18dd5977aa Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 10:57:25 +0000
+Subject: [PATCH 10/13] QEMU: Guard u2f-passthru.c behind u2f.found()
+
+u2f-passthru.c requires libudev and the u2f-emu dependency. Guard it
+behind u2f.found() so the build completes when u2f is disabled. This is
+a build workaround only; it does not change any device behavior.
+---
+ hw/usb/meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index 1b4d1507e4..9339afb8a9 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -59,7 +59,7 @@ endif
+ 
+ # U2F
+ system_ss.add(when: 'CONFIG_USB_U2F', if_true: files('u2f.c'))
+-if host_os == 'linux'
++if host_os == 'linux' and u2f.found()
+   system_ss.add(when: 'CONFIG_USB_U2F', if_true: [libudev, files('u2f-passthru.c')])
+ endif
+ if u2f.found()
+-- 
+2.39.5
+

@@ -1,0 +1,35 @@
+From 02b72491b28c46179ee21655a8d2ac7a9d3b1e54 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 17:31:41 +0000
+Subject: [PATCH 13/13] QEMU: Do not arm TIMG WDT via flashboot path unless
+ EN=0
+
+The TIMG watchdog armed itself via the flashboot path
+(flashboot_en && flash_boot_mode) even when the firmware never set
+WDTCONFIG0.EN. With wdt_disable=false (patch 0007) this caused healthy
+examples (blink, sd_spi_test, touch_spi_test, tft_ili9341,
+arduino_blink, wifi_scan, ble_notify) to take rst:0x7
+(TG0WDT_SYS_RESET) shortly after boot. On real ESP32 the WDT starts
+disabled and is only started when firmware sets EN. Require EN=1 to arm
+the WDT; the flashboot alternative is removed. Verified: all nine
+examples now show only rst:0x1, no rst:0x7.
+---
+ hw/timer/esp32_timg.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
+index f0f0d6499b..bfcfb6d940 100644
+--- a/hw/timer/esp32_timg.c
++++ b/hw/timer/esp32_timg.c
+@@ -548,7 +548,7 @@ static void esp32_timg_wdt_arm(Esp32TimgWdtState *ws, uint64_t ns_now)
+ {
+     timer_del(&ws->stage_timer);
+ 
+-    if (ws->parent->wdt_disable || !(ws->en || (ws->flashboot_en && ws->parent->flash_boot_mode))) {
++    if (ws->parent->wdt_disable || !ws->en) {
+         return;
+     }
+ 
+-- 
+2.39.5
+

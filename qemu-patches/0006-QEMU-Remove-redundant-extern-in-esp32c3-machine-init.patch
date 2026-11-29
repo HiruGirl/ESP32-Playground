@@ -1,7 +1,7 @@
 From dc8c537c10c03775a6badc704daed1f44236bcb3 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sun, 29 Nov 2026 08:45:40 +0000
-Subject: [PATCH 6/7] QEMU: Remove redundant extern in esp32c3 machine init
+Subject: [PATCH 06/13] QEMU: Remove redundant extern in esp32c3 machine init
 
 Remove redundant extern declaration of machine_class_allow_dynamic_sysbus_dev
 in hw/riscv/esp32c3.c that caused -Werror=redundant-decls when building

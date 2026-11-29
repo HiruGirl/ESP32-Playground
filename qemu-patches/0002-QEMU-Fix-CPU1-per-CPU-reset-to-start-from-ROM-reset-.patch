@@ -1,7 +1,7 @@
 From f8f664c90b53324c8d64209a678c2a0a83866384 Mon Sep 17 00:00:00 2001
 From: Arena Agent <agent@arena.ai>
 Date: Sun, 29 Nov 2026 08:45:31 +0000
-Subject: [PATCH 2/7] QEMU: Fix CPU1 per-CPU reset to start from ROM reset
+Subject: [PATCH 02/13] QEMU: Fix CPU1 per-CPU reset to start from ROM reset
  vector
 
 Initialize CPU1 PC to XCHAL_RESET_VECTOR_PADDR (0x40000400) and handle

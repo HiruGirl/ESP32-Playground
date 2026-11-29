@@ -86,7 +86,7 @@ SIG_LEN = 10
 # across IDF versions for the same function.
 SHORT_SIG_LEN = 4
 
-# Tiers are enabled by default (leave-one-out test passes: precision=1.00, recall=1.00).
+# Tiers are enabled (leave-one-out test passes: precision=1.00, recall=1.00).
 TIERS_ENABLED = True
 
 
@@ -180,8 +180,9 @@ def validate_call8_site(data: bytes, segmap, decoded: dict,
             if s_byte is not None and s_byte != actual[i]:
                 return False
 
-    # If we have a symbol hint, check target is within TOLERANCE.
-    if symbol_hint != 0 and abs(target_vma - symbol_hint) > TOLERANCE:
+    # If we have a symbol hint, check target EXACTLY equals hint.
+    # No tolerance window — prevents wrong-target false positives.
+    if symbol_hint != 0 and target_vma != symbol_hint:
         return False
 
     return True
@@ -275,16 +276,20 @@ def parse_elf_symbols(elf_path: str, symbol_names: list[str]) -> dict[str, int]:
     return addrs
 
 
-def find_call8s_near_hint(data: bytes, segmap, hint: int, tolerance: int = TOLERANCE,
+def find_call8s_near_hint(data: bytes, segmap, hint: int,
                           symbol_name: str = "",
                           signatures: dict[str, bytes] | None = None) -> list[dict]:
-    """Find CALL8s whose target is within `tolerance` of `hint` and pass strict validation."""
+    """Find CALL8s whose target EXACTLY equals `hint` and pass strict validation.
+
+    No tolerance window — target VMA must equal the symbol VMA exactly.
+    This prevents wrong-target false positives from nearby functions.
+    """
     results = []
     for off in range(0, len(data) - 2):
         decoded = decode_call8(data, off, segmap)
         if decoded is None:
             continue
-        if abs(decoded["target_vma"] - hint) > tolerance:
+        if decoded["target_vma"] != hint:
             continue
         if not validate_call8_site(data, segmap, decoded, symbol_name, hint,
                                    signatures or {}):
@@ -498,11 +503,11 @@ def run_string_anchor_scan(data: bytearray, segmap, symbol_name: str) -> int:
         decoded = decode_call8(data, off, segmap)
         if decoded is None:
             continue
-        # Target must match a candidate entry within tolerance
+        # Target must EXACTLY equal a candidate entry — no tolerance window
         matched = False
         matched_cand = None
         for cand in candidates:
-            if abs(decoded["target_vma"] - cand) <= TOLERANCE:
+            if decoded["target_vma"] == cand:
                 matched = True
                 matched_cand = cand
                 break
@@ -783,7 +788,7 @@ def run_leave_one_out(examples_dir: str = "examples",
         found_sites: list[tuple[str, dict]] = []
         for sym in radio_syms:
             hint = elf_addrs.get(sym, 0)
-            sites = find_call8s_near_hint(test_data, test_segmap, hint, TOLERANCE,
+            sites = find_call8s_near_hint(test_data, test_segmap, hint,
                                           sym, masked_sigs)
             for site in sites:
                 found_sites.append((sym, site))
@@ -961,9 +966,9 @@ def main() -> None:
         # esp_bt_controller_init returns ESP_FAIL so nimble_port_init aborts
         # gracefully instead of hitting NULL mutex handles.
         nop_seq = NOP_SEQUENCE_ERR if sym == "esp_bt_controller_init" else NOP_SEQUENCE
-        print(f"  Scanning for CALL8s targeting {sym} @ 0x{hint:08x} (±{TOLERANCE})...")
+        print(f"  Scanning for CALL8s targeting {sym} @ 0x{hint:08x} (exact match)...")
         count = 0
-        for decoded in find_call8s_near_hint(data, segmap, hint, TOLERANCE,
+        for decoded in find_call8s_near_hint(data, segmap, hint,
                                              sym, signatures):
             # Remove IRAM caller sites unless they pass strict validation
             if is_iram(decoded["pc_vma"]):
@@ -1002,6 +1007,7 @@ def main() -> None:
 
     # Strategy 1c: Full segment scan as fallback when no hints produce results
     # Scans all executable segments for CALL8s targeting known radio function VMAs.
+    # Exact match only — no tolerance window.
     if total_patched == 0:
         for sym in symbols_to_shim:
             hint = symbol_vaddrs.get(sym, 0)
@@ -1016,8 +1022,8 @@ def main() -> None:
                 # Remove IRAM caller sites
                 if is_iram(decoded["pc_vma"]):
                     continue
-                # Target must be within TOLERANCE of the hint
-                if abs(decoded["target_vma"] - hint) > TOLERANCE * 4:
+                # Target must EXACTLY equal hint — no tolerance window
+                if decoded["target_vma"] != hint:
                     continue
                 # Verify original byte was a real CALL8 before patching
                 original_byte = data[off]

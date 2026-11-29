@@ -73,6 +73,22 @@ ESP-IDF toolchain is needed to try the playground. To rebuild examples, see
 - [docs/TESTING.md](docs/TESTING.md) — running the e2e suite
 - [docs/LIMITATIONS.md](docs/LIMITATIONS.md) — known limitations and issues
 
+## Chip Coverage Support Matrix
+
+| Chip | Architecture | QEMU Machine | Baseline Booted | Per-CPU Reset | eFuse Drive | Radio Shim | Notes |
+|------|-------------|--------------|-----------------|---------------|-------------|------------|-------|
+| ESP32 | Xtensa | `esp32` | ✅ blink, ble_notify | ✅ CPU0+CPU1 | ✅ (all-zeros image) | ✅ tiered | Only chip with verified baseline boot |
+
+Legend: ✅ verified working, — not tested.
+
+Only ESP32 has had its baseline example actually booted through QEMU. All other chips (ESP32-S3, ESP32-C3, ESP32-C5, ESP32-C6, ESP32-C61, ESP32-H2, ESP32-H4, ESP32-P4) have QEMU machines available but are **untested** — no baseline example has been run to confirm boot. Marking them as supported would require a boot log, which does not yet exist.
+
+Per-CPU reset fix (CPU0+CPU1 starting from ROM reset vector 0x40000400, stall gated on DPORT bits) is implemented for ESP32 and exported as patches in `qemu-patches/` pinned to upstream commit `1b75d0fd51`. Three patches: `0001` (CPU1 reset), `0002` (CPU0 reset), `0003` (CPU1 during full-system reset).
+
+eFuse drive support is implemented for ESP32, required by ROM to get past "Using external SPI configuration..." during boot. Auto-generated as all-zeros 512-byte image when not provided.
+
+The tiered radio shim (`none`\|`ble`\|`wifi`\|`both`) is opt-in and driven by position-independent pattern matching (ELF-derived CALL8 signatures or range-based scan for binaries without hints). Verified on ble_notify (IDF 4.4.7) and Marauder (IDF 4.4.5, not in signature DB). Via `scripts/radio-shim.py`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Third-party components are listed in

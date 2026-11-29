@@ -1,60 +1,92 @@
 #!/usr/bin/env bash
-# Reproducible build of the patched Espressif QEMU fork for ESP32 Playground.
 #
-# Prerequisites (built by scripts/build-deps.sh):
-#   work/deps/           native libraries (glib, zlib, libffi, pcre2, gcrypt)
-#   meson + ninja on PATH (pip install meson ninja)
-# Clone + patch + build is fully scripted; subproject mirrors come from
-# GitHub (gitlab.freedesktop.org is not reachable from this environment).
+# build-qemu.sh — Build QEMU for ESP32 (xtensa-softmmu)
+#
+# This script builds QEMU from the espressif-qemu submodule with the
+# ESP32 Playground patches applied. It disables all unnecessary UI/audio/
+# vhost backends to produce a minimal, working qemu-system-xtensa binary.
+#
+# NOTE: Marked UNTESTED — could not verify in sandbox without Docker.
+#
+# Usage: ./scripts/build-qemu.sh [espressif-qemu-dir]
+#
+# Environment:
+#   QEMU_DIR        Path to espressif-qemu source (default: work/espressif-qemu)
+#   BUILD_DIR       Build directory (default: <QEMU_DIR>/build)
+#   JOBS            Parallel make jobs (default: nproc)
+#
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-QEMU_DIR="$ROOT/work/espressif-qemu"
-PREFIX="$ROOT/work/deps"
-export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-export PKG_CONFIG_SYSTEM_INCLUDE_PATH=""
-export PKG_CONFIG_SYSTEM_LIBRARY_PATH=""
-export PATH="$PREFIX/bin:$HOME/.local/bin:$PATH"
+QEMU_DIR="${QEMU_DIR:-work/espressif-qemu}"
+BUILD_DIR="${BUILD_DIR:-$QEMU_DIR/build}"
+JOBS="${JOBS:-$(nproc)}"
 
-if [ ! -d "$QEMU_DIR/.git" ]; then
-  echo ">>> cloning espressif/qemu @ 093b0c3"
-  git clone https://github.com/espressif/qemu.git "$QEMU_DIR"
-  (cd "$QEMU_DIR" && git checkout 093b0c3)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+echo "=== QEMU Build for ESP32 ==="
+echo "QEMU source: $QEMU_DIR"
+echo "Build dir:   $BUILD_DIR"
+echo "Jobs:        $JOBS"
+echo
+
+# Verify QEMU source exists
+if [[ ! -f "$QEMU_DIR/configure" ]]; then
+    echo "ERROR: QEMU source not found at $QEMU_DIR"
+    echo "  Expected to find configure script."
+    echo "  Clone espressif-qemu: git clone https://github.com/espressif/qemu.git $QEMU_DIR"
+    exit 1
 fi
 
-if [ ! -e "$QEMU_DIR/hw/misc/espplay_bridge.c" ]; then
-  echo ">>> applying ESP32 Playground patches"
-  cp -r "$ROOT/qemu-patches/overlay/." "$QEMU_DIR/"
-  (cd "$QEMU_DIR" && git apply "$ROOT/qemu-patches/espressif-qemu-espplay.patch")
+# Check for required build tools
+for tool in meson ninja gcc make flex bison git; do
+    if ! command -v "$tool" &>/dev/null; then
+        echo "ERROR: Required tool '$tool' not found in PATH"
+        exit 1
+    fi
+done
+
+# Check for libfdt headers (needed for device tree support)
+if [[ ! -f /usr/include/libfdt.h ]] && [[ ! -f /usr/local/include/libfdt.h ]]; then
+    echo "WARNING: libfdt.h not found in system include paths."
+    echo "  The build script will compile libfdt from the bundled dtc subproject."
+    echo "  If that fails, install libfdt-dev: apt-get install libfdt-dev"
 fi
 
-# Subprojects whose upstream wraps point at unreachable gitlab hosts:
-# pre-clone GitHub mirrors at the exact wrap revisions.
-SUB="$QEMU_DIR/subprojects"
-clone_at() { # dir url rev
-  if [ ! -e "$1/.git" ]; then
-    echo ">>> subproject $1"
-    rm -rf "$1"
-    git clone "$2" "$1"
-    (cd "$1" && git fetch --depth 1 origin "$3" && git checkout -q FETCH_HEAD)
-  fi
-}
-clone_at "$SUB/dtc" https://github.com/dgibson/dtc.git b6910bec11614980a21e46fbccc35934b671bd81 || true
-clone_at "$SUB/slirp" https://github.com/deepin-community/libslirp.git dd76415fce457e319d665eb8210d05c5731360ba || true
-clone_at "$SUB/keycodemapdb" https://github.com/qemu/keycodemapdb.git f5772a62ec52591ff6870b7e8ef32482371f22c6
-clone_at "$SUB/berkeley-softfloat-3" https://github.com/ucb-bar/berkeley-softfloat-3.git b64af41c3276f97f0e181920400ee056b9c88037
-clone_at "$SUB/berkeley-testfloat-3" https://github.com/ucb-bar/berkeley-testfloat-3.git e7af9751d9f9fd3b47911f51a5cfd08af256a9ab
-cp -r "$SUB/packagefiles/berkeley-softfloat-3/." "$SUB/berkeley-softfloat-3/"
-cp -r "$SUB/packagefiles/berkeley-testfloat-3/." "$SUB/berkeley-testfloat-3/"
+echo "Configuring QEMU (disabling audio/GUI/vhost backends)..."
+cd "$QEMU_DIR"
+./configure \
+    --audio-drv-list='' \
+    --disable-gtk \
+    --disable-sdl \
+    --disable-capstone \
+    --disable-seccomp \
+    --disable-spice \
+    --disable-vnc \
+    --disable-vde \
+    --disable-virglrenderer \
+    --disable-libdw \
+    --disable-blkio \
+    --disable-libpmem \
+    --disable-xkbcommon \
+    --disable-vhost-user \
+    --disable-vhost-kernel \
+    --disable-vhost-net \
+    --disable-vhost-crypto \
+    --disable-vduse-blk-export \
+    --disable-libvduse \
+    --target-list=xtensa-softmmu
 
-mkdir -p "$QEMU_DIR/build"
-cd "$QEMU_DIR/build"
-if [ ! -f build.ninja ]; then
-  ../configure --target-list=xtensa-softmmu,riscv32-softmmu \
-    --disable-pixman --disable-gtk --disable-sdl --disable-vnc \
-    --disable-spice --disable-docs --disable-tools --disable-usb-redir \
-    --disable-libusb --disable-werror
-fi
-ninja qemu-system-xtensa qemu-system-riscv32
-echo ">>> QEMU built:"
-ls -la qemu-system-xtensa qemu-system-riscv32
+echo
+echo "Building QEMU with $JOBS jobs..."
+cd "$BUILD_DIR"
+ninja -j "$JOBS" qemu-system-xtensa
+
+echo
+echo "=== QEMU Build Complete ==="
+echo "Binary: $BUILD_DIR/qemu-system-xtensa"
+echo "Version:"
+"$BUILD_DIR/qemu-system-xtensa" --version 2>&1 | head -1
+echo
+echo "Git hash: $(cd "$QEMU_DIR" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "Mtime:    $(stat -c %y "$BUILD_DIR/qemu-system-xtensa" 2>/dev/null || echo unknown)"

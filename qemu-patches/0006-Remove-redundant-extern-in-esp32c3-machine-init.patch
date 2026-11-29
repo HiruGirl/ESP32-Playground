@@ -1,0 +1,26 @@
+From: Arena Agent <arena-agent@e2b.local>
+Date: Mon, 23 Nov 2026 00:00:00 +0000
+Subject: [PATCH] Remove redundant extern declaration in esp32c3 machine init
+
+Remove the redundant `extern void machine_class_allow_dynamic_sysbus_dev(...)`
+declaration in hw/riscv/esp32c3.c that duplicates the declaration in
+include/hw/boards.h. This was causing a "-Werror=redundant-decls" build
+failure when building the riscv32-softmmu target.
+
+This is a pure build fix; it does not change device behavior.
+---
+ hw/riscv/esp32c3.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/hw/riscv/esp32c3.c b/hw/riscv/esp32c3.c
+index 17cd12be92..82e35b90a5 100644
+--- a/hw/riscv/esp32c3.c
++++ b/hw/riscv/esp32c3.c
+@@ -678,7 +678,6 @@ static void esp32c3_machine_init(MachineState *machine)
+ static void esp32c3_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+-    extern void machine_class_allow_dynamic_sysbus_dev(MachineClass *mc, const char *type);
+     machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
+     mc->desc = "Espressif ESP32-C3 machine";
+     mc->default_cpu_type = TYPE_ESP_RISCV_CPU;

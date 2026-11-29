@@ -1,5 +1,5 @@
 // QEMU session manager: process lifecycle + bridge socket + QMP control.
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, execSync } from "node:child_process";
 import { createServer, Server, Socket } from "node:net";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, writeFileSync, rmSync, existsSync, copyFileSync, openSync, readFileSync } from "node:fs";
@@ -17,6 +17,13 @@ export interface SessionConfig {
   sdBus?: 2 | 3; // QEMU SPI controller, default 3
   flashSize?: string; // e.g. "2MB"
   tft?: { bus: number; dcPin?: number; w?: number; h?: number }; // virtual SPI LCD
+  efuseImage?: string; // optional eFuse image; copied per session (required
+                       // by ROM for Marauder to get past "Using external SPI
+                       // configuration...")
+  radio?: "none" | "ble" | "wifi" | "both"; // tiered opt-in radio shim;
+                                            // "ble" NOPs BT controller init,
+                                            // "wifi" NOPs WiFi init,
+                                            // "both" NOPs both, "none" off
 }
 
 export interface SessionInfo {
@@ -71,8 +78,37 @@ export class QemuSession extends EventEmitter {
     const flash = join(this.tmp, "flash.bin");
     copyFileSync(this.cfg.firmware, flash);
 
+    // Tiered opt-in radio shim: patch the firmware copy before QEMU launches.
+    // The shim NOPs out radio controller init call sites based on the signature DB.
+    if (this.cfg.radio && this.cfg.radio !== "none") {
+      const shim = join(resolve(process.cwd(), "scripts", "radio-shim.py"));
+      const sigDb = join(resolve(process.cwd(), "work", "radio-sig-db.json"));
+      const out = join(this.tmp, `flash.${this.cfg.radio}.bin`);
+      try {
+        execSync(
+          `python3 "${shim}" "${flash}" ${this.cfg.radio} --sig-db "${sigDb}" --out "${out}"`,
+          { stdio: "pipe", cwd: resolve(process.cwd()) },
+        );
+        // Replace flash with the shimmed copy so QEMU boots the patched image.
+        copyFileSync(out, flash);
+      } catch (err) {
+        // Non-fatal: fall back to unmodified firmware if shim fails.
+        console.warn(`[radio-shim] tier ${this.cfg.radio} failed for ${this.cfg.firmware}: ${err}`);
+      }
+    }
+
     const sd = this.cfg.sdImage ? join(this.tmp, "sd.img") : undefined;
     if (sd && this.cfg.sdImage) copyFileSync(this.cfg.sdImage, sd);
+    // eFuse drive is always attached: auto-generate all-zeros image if none provided
+    // (ROM requires valid eFuse reads to exit "Using external SPI configuration...")
+    const efuse = join(this.tmp, "efuse.bin");
+    if (this.cfg.efuseImage) {
+      copyFileSync(this.cfg.efuseImage, efuse);
+    } else {
+      // Generate all-zeros eFuse image (512 bytes) — verified to let ROM proceed
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(efuse, Buffer.alloc(512, 0x00));
+    }
 
     const port = await this.listenBridge();
     this.port = port;
@@ -83,9 +119,13 @@ export class QemuSession extends EventEmitter {
       "-serial", "none",
       "-drive", `file=${flash},if=mtd,format=raw`,
       ...(sd ? ["-drive", `file=${sd},if=sd,format=raw`] : []),
+      ...(efuse ? [
+        "-drive", `file=${efuse},if=none,format=raw,id=efuse`,
+        "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse",
+      ] : []),
       "-icount", String(Math.max(1, Math.min(this.cfg.icount ?? 3, 10))), // QEMU esp32 icount shift max = 10
       "-chardev", `socket,id=espsock,host=127.0.0.1,port=${port},server=off`,
-      "-netdev", "user,id=net0",
+      "-netdev", "hubport,id=net0,hubid=0",
       "-device", `espplay.bridge,chardev=espsock,netdev=net0,cave-addr=${CAVE[machine]}` +
         (this.cfg.touch ? `,touch-bus=${this.cfg.touch.bus},touch-cs-pin=${this.cfg.touch.csPin ?? 33},touch-irq-pin=${this.cfg.touch.irqPin ?? 36}` : "") +
         (this.cfg.elf ? `,elf=${resolve(this.cfg.elf)}` : "") +

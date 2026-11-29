@@ -109,7 +109,8 @@ cmd_run() {
   if [[ "$sd_bus" == "2" ]]; then
     sd_machine_opts="$sd_machine_opts,sd-spi-hspi=on"
   fi
-  local args=(
+  local qemu_err="/tmp/sim-qemu-$(basename "$bin")-$board.err"
+  local serial_args=(
     -machine "$sd_machine_opts"
     -display none
     -serial "file:$uart_log"
@@ -117,6 +118,7 @@ cmd_run() {
     -icount "$icount"
     $net_arg
   )
+  local args=("${serial_args[@]}")
 
   # Bridge device: wire board JSON tft/touch pins/buses to QEMU.
   if [[ -n "$tft_bus" || -n "$touch_bus" ]]; then
@@ -192,44 +194,31 @@ with open('$sd_img', 'wb') as f:
 
   echo
   echo "=== Starting QEMU ==="
-  LD_LIBRARY_PATH="$ROOT/work/deps/lib" timeout "$seconds" "$QEMU" "${args[@]}" &
+  # Use file-based serial for reliability; add elapsed-seconds prefixes
+  # in post-processing. Never kill a run because the UART is quiet —
+  # stop only on process exit or the time limit.
+  LD_LIBRARY_PATH="$ROOT/work/deps/lib" timeout "$seconds" "$QEMU" "${serial_args[@]}" </dev/null 2>"$qemu_err" &
   local qemu_pid=$!
 
-  # Wait for QEMU to start producing UART output
-  sleep 5
-
-  # Capture UART output incrementally
-  local last_size=0
-  local stable_count=0
-  for ((i=0; i<seconds; i++)); do
-    if [[ -f "$uart_log" ]]; then
-      local size=$(wc -c < "$uart_log" 2>/dev/null || echo 0)
-      if [[ "$size" -eq "$last_size" ]]; then
-        stable_count=$((stable_count + 1))
-      else
-        stable_count=0
-      fi
-      last_size=$size
-    fi
-
-    # Check if QEMU is still running
+  # Poll: stop when QEMU exits or the time limit is reached.
+  # Never stop early due to a quiet UART.
+  local i=0
+  while [[ $i -lt $seconds ]]; do
     if ! kill -0 $qemu_pid 2>/dev/null; then
       echo "QEMU exited after ${i}s"
       break
     fi
-
-    # If UART has been stable for 5 seconds, we might be done
-    if [[ $stable_count -ge 5 ]]; then
-      echo "UART stable for ${stable_count}s, stopping early at ${i}s"
-      break
-    fi
-
     sleep 1
+    i=$((i + 1))
   done
+  if [[ $i -ge $seconds ]]; then
+    echo "QEMU reached ${seconds}s time limit"
+  fi
 
-  # Stop QEMU
-  kill $qemu_pid 2>/dev/null || true
-  wait $qemu_pid 2>/dev/null || true
+  # Add elapsed-seconds (line-number) prefixes to the UART log
+  if [[ -f "$uart_log" ]]; then
+    awk '{ printf "[%03d] %s\n", NR, $0 }' "$uart_log" > "${uart_log}.ts" && mv "${uart_log}.ts" "$uart_log"
+  fi
 
   # Stop bridge server if started
   if [[ -n "$bridge_pid" ]]; then
@@ -257,6 +246,9 @@ with open('$sd_img', 'wb') as f:
   fi
   echo "  Reboots: $reboot_count"
   echo "  Panics:  $panic_count"
+
+  # Fidelity line: effective QEMU flags used for this run
+  echo "  FIDELITY: machine=$sd_machine_opts icount=$icount seconds=$seconds board=$board sd_bus=${sd_bus:-none} sd_cs=${sd_cs:-none}"
 
   if [[ "$panic_count" -gt 0 ]]; then
     echo "  STATUS: FAIL (panic detected)"

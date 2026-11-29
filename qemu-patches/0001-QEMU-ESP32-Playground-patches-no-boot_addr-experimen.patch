@@ -1,16 +1,17 @@
-From bc5c593223d4d469a3767d71cb36b7e8aa7222f7 Mon Sep 17 00:00:00 2001
-From: Arena Agent <arena-agent@e2b.local>
-Date: Wed, 25 Nov 2026 17:23:10 +0000
-Subject: [PATCH 1/4] QEMU: save espplay patches + CPU1 boot_addr experiment
- (to be reverted)
+From 369fc550e6793944ca610bc076551254d0b08b71 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 08:45:27 +0000
+Subject: [PATCH 1/7] QEMU: ESP32 Playground patches (no boot_addr experiment)
 
+Apply pre-existing espplay QEMU patches without the CPU1 boot_addr experiment.
+Includes bridge, core, BLE, WiFi, SD/SPI, GPIO, I2C, UART, and SoC
+integration changes.
 ---
  accel/tcg/cpu-exec.c             |   4 +
  gdbstub/gdbstub.c                |  13 +-
  hw/char/esp32_uart.c             |  37 +-
  hw/gpio/esp32_gpio.c             |  67 ++-
  hw/i2c/esp32_i2c.c               |  80 ++-
- hw/misc/esp32_dport.c            |  26 +
  hw/misc/esp32_ledc.c             |  17 +-
  hw/misc/espplay_ble.c            | 126 +++++
  hw/misc/espplay_bridge.c         | 417 +++++++++++++++
@@ -30,13 +31,12 @@ Subject: [PATCH 1/4] QEMU: save espplay patches + CPU1 boot_addr experiment
  include/exec/gdbstub.h           |   1 +
  include/hw/gpio/esp32_gpio.h     |   6 +-
  include/hw/i2c/esp32_i2c.h       |   1 +
- include/hw/misc/esp32_dport.h    |   2 +
  include/hw/misc/espplay_bridge.h | 155 ++++++
  include/hw/ssi/esp32_spi.h       |   3 +
  subprojects/.wraplock            |   0
  subprojects/slirp.wrap           |   4 +-
  system/cpus.c                    |   5 +-
- 31 files changed, 3187 insertions(+), 55 deletions(-)
+ 29 files changed, 3159 insertions(+), 55 deletions(-)
  create mode 100644 hw/misc/espplay_ble.c
  create mode 100644 hw/misc/espplay_bridge.c
  create mode 100644 hw/misc/espplay_core.c
@@ -427,71 +427,6 @@ index 5f4022f0b1..86b85ade98 100644
  
      fifo8_create(&s->tx_fifo, ESP32_I2C_FIFO_LENGTH);
      fifo8_create(&s->rx_fifo, ESP32_I2C_FIFO_LENGTH);
-diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
-index 1bb2435f48..fe6ef8bd1f 100644
---- a/hw/misc/esp32_dport.c
-+++ b/hw/misc/esp32_dport.c
-@@ -27,6 +27,9 @@
- 
- #define ESP32_DPORT_SIZE        (DR_REG_DPORT_APB_BASE - DR_REG_DPORT_BASE)
- 
-+#define DPORT_BT_LPCK_DIV_INT  0x0d4
-+#define DPORT_BT_LPCK_DIV_FRAC 0x0d8
-+
- #define MMU_RANGE_SIZE          (ESP32_CACHE_PAGES_PER_REGION * sizeof(uint32_t))
- #define MMU_RANGE_LAST          (MMU_RANGE_SIZE - sizeof(uint32_t))
- 
-@@ -119,6 +122,12 @@ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
-     case APP_IRAM0_MMU_FIRST ... APP_IRAM0_MMU_LAST:
-         r = get_mmu_entry(&s->cache_state[1].iram0, APP_IRAM0_MMU_FIRST, addr);
-         break;
-+    case DPORT_BT_LPCK_DIV_INT:
-+        r = s->bt_lpclk_div_int;
-+        break;
-+    case DPORT_BT_LPCK_DIV_FRAC:
-+        r = s->bt_lpclk_div_frac;
-+        break;
-     case A_DPORT_SLAVE_SPI_CONFIG:
-         r = s->slave_spi_config_reg;
-         break;
-@@ -151,6 +160,15 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
-         break;
-     case A_DPORT_APPCPU_BOOT_ADDR:
-         s->appcpu_boot_addr = value;
-+        /* The guest programs DPORT_APPCPU_BOOT_ADDR to tell the app CPU where to
-+         * start executing once released from reset. QEMU does not load a real ESP32
-+         * ROM for the app CPU, so its reset vector is erased flash (0xFF) and CPU1
-+         * would otherwise strand there. Pulse the app-cpu reset so the SOC reset
-+         * handler (esp32.c, target code) can start CPU1 from the configured boot
-+         * address instead of the invalid reset vector. */
-+        if (value) {
-+            qemu_irq_pulse(s->appcpu_reset_req);
-+        }
-         break;
-     case A_DPORT_CPU_PER_CONF:
-         s->cpuperiod_sel = value & R_DPORT_CPU_PER_CONF_CPUPERIOD_SEL_MASK;
-@@ -221,6 +239,12 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
-     case APP_IRAM0_MMU_FIRST ... APP_IRAM0_MMU_LAST:
-         set_mmu_entry(&s->cache_state[1].iram0, APP_IRAM0_MMU_FIRST, addr, value);
-         break;
-+    case DPORT_BT_LPCK_DIV_INT:
-+        s->bt_lpclk_div_int = value & 0x1fff;
-+        break;
-+    case DPORT_BT_LPCK_DIV_FRAC:
-+        s->bt_lpclk_div_frac = value & 0x0fffffff;
-+        break;
-     case A_DPORT_SLAVE_SPI_CONFIG:
-         s->slave_spi_config_reg = value;
-         qemu_set_irq(s->flash_enc_en_gpio, FIELD_EX32(value, DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_ENCRYPT_ENABLE));
-@@ -368,6 +392,8 @@ static void esp32_dport_reset_hold(Object *obj, ResetType type)
- {
-     Esp32DportState *s = ESP32_DPORT(obj);
- 
-+    s->bt_lpclk_div_int = 0xff;
-+    s->bt_lpclk_div_frac = 0x02001001;
-     s->appcpu_boot_addr = 0;
-     s->appcpu_clkgate_state = false;
-     s->appcpu_reset_state = true;
 diff --git a/hw/misc/esp32_ledc.c b/hw/misc/esp32_ledc.c
 index 9cebea9821..643a9cf0f4 100644
 --- a/hw/misc/esp32_ledc.c
@@ -3759,19 +3694,6 @@ index b17dc75c8d..5816693e3c 100644
      Fifo8 rx_fifo;
      Fifo8 tx_fifo;
      bool trans_ongoing;
-diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
-index 3dfc0ab4ce..b4517ff8f7 100644
---- a/include/hw/misc/esp32_dport.h
-+++ b/include/hw/misc/esp32_dport.h
-@@ -74,6 +74,8 @@ typedef struct Esp32DportState {
-     uint32_t cpuperiod_sel;
-     uint32_t cache_ill_trap_en_reg;
-     uint32_t slave_spi_config_reg;
-+    uint32_t bt_lpclk_div_int;
-+    uint32_t bt_lpclk_div_frac;
- 
- } Esp32DportState;
- 
 diff --git a/include/hw/misc/espplay_bridge.h b/include/hw/misc/espplay_bridge.h
 new file mode 100644
 index 0000000000..73210c601f

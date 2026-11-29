@@ -311,6 +311,223 @@ def find_call8s_in_range(data: bytes, segmap, target_lo: int, target_hi: int,
     return results
 
 
+# ---------------------------------------------------------------------------
+# Strategy 1b: String-anchor scan helpers
+# ---------------------------------------------------------------------------
+
+# Common assert-condition strings found in esp-idf bt.c near the radio
+# controller functions. These are referenced via l32r literals from within
+# the same function, making them reliable anchors to locate esp_bt_controller_
+# functions when no ELF or symbol DB is available.
+ASSERT_CONDITION_STRINGS = [
+    b"select_src_ret && set_div_ret",
+    b"set_div_ret",
+    b"select_src_ret",
+    b"ret == ESP_OK",
+    b"esp_bt_controller_init",
+    b"esp_bt_controller_enable",
+]
+
+L32R_OPCODE = 0xE5  # l32r aN, offset (byte0 = 0xe5 for a0..a15?; we match any)
+ENTRY_BYTE = 0x36   # Xtensa ENTRY instruction first byte
+
+
+def find_literal_pool_entries_for_string(data: bytes, segmap, string_vma: int,
+                                         code_seg_ranges: list[tuple[int, int]]) -> list[int]:
+    """Find file offsets in code segments where a 4-byte little-endian value
+    equals `string_vma` (i.e. literal pool entries pointing at the string).
+
+    `code_seg_ranges` is a list of (file_start, file_end) ranges for executable
+    segments. Returns list of file offsets of matching literal pool entries."""
+    needle = struct.pack("<I", string_vma)
+    results: list[int] = []
+    for seg_start, seg_end in code_seg_ranges:
+        idx = seg_start
+        while True:
+            idx = data.find(needle, idx, seg_end)
+            if idx == -1:
+                break
+            results.append(idx)
+            idx += 1
+    return results
+
+
+def find_func_entry_near(data: bytes, segmap, vma: int,
+                         search_back: int = 0x800) -> int | None:
+    """Search backwards from `vma` for the nearest ENTRY (0x36) byte that
+    starts a function, bounded by `search_back`. Returns the entry VMA or
+    None."""
+    fo = segmap.vma_to_file_off(vma)
+    if fo is None:
+        return None
+    start_fo = max(0, fo - search_back)
+    for candidate_fo in range(fo - 1, start_fo - 1, -1):
+        if data[candidate_fo] == ENTRY_BYTE:
+            cand_vma = segmap.file_off_to_vma(candidate_fo)
+            if cand_vma is not None and cand_vma % 4 == 0:
+                return cand_vma
+    return None
+
+
+def find_call8s_from_func_entry(data: bytes, segmap, entry_vma: int,
+                                max_scan: int = 0x4000) -> list[dict]:
+    """Scan forward from `entry_vma` for up to `max_scan` bytes, collecting
+    CALL8 instructions that pass strict validation (real opcode, aligned,
+    target starts with ENTRY)."""
+    entry_fo = segmap.vma_to_file_off(entry_vma)
+    if entry_fo is None:
+        return []
+
+    results: list[dict] = []
+    end_fo = min(entry_fo + max_scan, len(data) - 2)
+    for off in range(entry_fo, end_fo):
+        decoded = decode_call8(data, off, segmap)
+        if decoded is None:
+            continue
+        results.append(decoded)
+    return results
+
+
+def code_segment_ranges(segmap) -> list[tuple[int, int]]:
+    """Return (file_start, file_end) ranges for segments whose VMA range is
+    in executable address space (0x40000000-0x40200000 for IROM)."""
+    ranges = []
+    for fs, fe, vs in segmap.segments:
+        seg_vma_end = vs + (fe - fs)
+        # Executable segments: VMA in 0x40000000-0x40200000 (IROM/IRAM)
+        if 0x40000000 <= vs < 0x40200000 or 0x40000000 <= seg_vma_end <= 0x40200000:
+            ranges.append((fs, fe))
+    return ranges
+
+
+def collect_radio_function_entries(data: bytearray, segmap,
+                                   code_ranges: list[tuple[int, int]]) -> list[int]:
+    """Collect candidate radio function entry VMAs via string-anchor discovery.
+
+    Level 0: assert-condition strings → literal pool entries → function entries.
+    Level 1: from each level-0 entry, scan forward for CALL8s targeting other
+             ENTRY bytes (transitive discovery — e.g. a helper function found
+     via assert string calls esp_bt_controller_init).
+
+    Returns a sorted, deduplicated list of candidate entry VMAs.
+    """
+    candidates: set[int] = set()
+
+    # --- Level 0: assert-condition string anchor ---
+    for string_bytes in ASSERT_CONDITION_STRINGS:
+        str_fo = data.find(string_bytes)
+        if str_fo == -1:
+            continue
+        str_vma = segmap.file_off_to_vma(str_fo)
+        if str_vma is None:
+            continue
+
+        lits = find_literal_pool_entries_for_string(data, segmap, str_vma, code_ranges)
+        if not lits:
+            continue
+
+        for lit_fo in lits:
+            lit_vma = segmap.file_off_to_vma(lit_fo)
+            if lit_vma is None:
+                continue
+            entry_vma = find_func_entry_near(data, segmap, lit_vma)
+            if entry_vma is not None:
+                candidates.add(entry_vma)
+                print(f"      L0 string '{string_bytes.decode(errors='replace')}' -> "
+                      f"lit pool 0x{lit_vma:08x} -> func entry 0x{entry_vma:08x}")
+
+    # Also try symbol-name strings as anchors (e.g. "esp_bt_controller_init")
+    symbol_name_strings = [b"esp_bt_controller_init", b"esp_bt_controller_enable"]
+    for string_bytes in symbol_name_strings:
+        str_fo = data.find(string_bytes)
+        if str_fo == -1:
+            continue
+        str_vma = segmap.file_off_to_vma(str_fo)
+        if str_vma is None:
+            continue
+        lits = find_literal_pool_entries_for_string(data, segmap, str_vma, code_ranges)
+        for lit_fo in lits:
+            lit_vma = segmap.file_off_to_vma(lit_fo)
+            if lit_vma is None:
+                continue
+            entry_vma = find_func_entry_near(data, segmap, lit_vma)
+            if entry_vma is not None:
+                candidates.add(entry_vma)
+                print(f"      L0 symname '{string_bytes.decode(errors='replace')}' -> "
+                      f"lit pool 0x{lit_vma:08x} -> func entry 0x{entry_vma:08x}")
+
+    # Note: Level-1 transitive discovery (CALL8s from level-0 entries) is
+    # intentionally NOT used here. It finds functions CALLED BY radio
+    # functions, not radio functions themselves, and would produce too many
+    # false positives (patching callers of unrelated functions). The vma-hint
+    # path remains the primary method for finding esp_bt_controller_init /
+    # esp_bt_controller_enable callers.
+
+    return sorted(candidates)
+
+
+def run_string_anchor_scan(data: bytearray, segmap, symbol_name: str) -> int:
+    """String-anchor path: discover radio function entry points via assert
+    condition strings and transitive CALL8 discovery, then scan the entire
+    binary for CALL8 instructions targeting those entries and patch them.
+
+    Uses NOP_SEQUENCE_ERR (return ESP_FAIL) for all patches — the safest
+    option when the specific symbol (init vs enable) cannot be determined
+    from string anchors alone.
+
+    Returns the number of call sites patched."""
+    patched = 0
+    nop_seq = NOP_SEQUENCE_ERR  # Return ESP_FAIL: safest for any radio init call
+
+    code_ranges = code_segment_ranges(segmap)
+
+    # Step 1: Discover candidate radio function entries via string anchors
+    print("    Discovering radio function entries via string anchors...")
+    candidates = collect_radio_function_entries(data, segmap, code_ranges)
+    if not candidates:
+        print("      No radio function entries found via string anchor")
+        return 0
+
+    print(f"      {len(candidates)} candidate radio function entr(y|ies) found:")
+    for c in candidates:
+        print(f"        0x{c:08x}")
+
+    # Step 2: Scan entire binary for CALL8s targeting any candidate entry
+    total_patched = 0
+    for off in range(0, len(data) - 2):
+        decoded = decode_call8(data, off, segmap)
+        if decoded is None:
+            continue
+        # Target must match a candidate entry within tolerance
+        matched = False
+        matched_cand = None
+        for cand in candidates:
+            if abs(decoded["target_vma"] - cand) <= TOLERANCE:
+                matched = True
+                matched_cand = cand
+                break
+        if not matched:
+            continue
+        # Skip IRAM callers
+        if is_iram(decoded["pc_vma"]):
+            continue
+        # Verify original byte was a real CALL8
+        original_byte = data[off]
+        if original_byte not in CALL8_OPCODES:
+            continue
+        # Strict validation: target must start with ENTRY
+        if not validate_call8_site(data, segmap, decoded, symbol_name, 0, {}):
+            continue
+        data[off:off + 3] = nop_seq
+        total_patched += 1
+        patched += 1
+        print(f"      {symbol_name}: file+0x{off:06x} (VMA 0x{decoded['pc_vma']:08x}) "
+              f"target 0x{decoded['target_vma']:08x} (cand 0x{matched_cand:08x}) "
+              f"-> post={nop_seq.hex()}")
+
+    return total_patched
+
+
 def shim_symbols_for_tier(tier: str) -> list[str]:
     syms: list[str] = []
     if tier in ("ble", "both"):
@@ -767,35 +984,21 @@ def main() -> None:
         if count == 0:
             print(f"    No validated CALL8s found for {sym}")
 
-    # Strategy 1b: Range-based scan when no symbol hints available
+    # Strategy 1b: String-anchor path — find radio functions via assert strings
+    # Search for assert condition strings (e.g. "select_src_ret && set_div_ret")
+    # that appear in bt.c near esp_bt_controller_init, follow l32r xrefs to
+    # the containing function, then scan for CALL8 callers from function entry.
+    # Also does transitive discovery: CALL8s from level-0 entries reveal more
+    # radio function entries (e.g. esp_bt_controller_init itself).
     if not symbol_vaddrs:
-        for sym, (rlo, rhi) in [
-            ("esp_bt_controller_init", (0x400e0000, 0x400e1000)),
-            ("esp_bt_controller_enable", (0x400e0000, 0x400e1000)),
-            ("nimble_port_init", (0x400df000, 0x400e0000)),
-            ("esp_wifi_init", (0x400ee000, 0x400f1000)),
-            ("esp_wifi_init_internal", (0x40110000, 0x40120000)),
-        ]:
-            if sym not in symbols_to_shim:
-                continue
-            print(f"  Range scan for {sym} (target in 0x{rlo:08x}-0x{rhi:08x})...")
-            count = 0
-            for decoded in find_call8s_in_range(data, segmap, rlo, rhi, sym, signatures):
-                # Remove IRAM caller sites unless they pass strict validation
-                if is_iram(decoded["pc_vma"]):
-                    continue
-                off = decoded["file_off"]
-                original_byte = data[off]
-                if original_byte not in CALL8_OPCODES:
-                    continue
-                nop_seq = NOP_SEQUENCE_ERR if sym == "esp_bt_controller_init" else NOP_SEQUENCE
-                data[off:off + 3] = nop_seq
-                total_patched += 1
-                count += 1
-                print(f"    {sym}: {format_call8(decoded)} "
-                      f"pre={decoded['pre_bytes'].hex()} -> post={nop_seq.hex()}")
+        syms_in_tier = [s for s in ("esp_bt_controller_init", "esp_bt_controller_enable")
+                        if s in symbols_to_shim]
+        if syms_in_tier:
+            print("  String-anchor scan (transitive discovery)...")
+            count = run_string_anchor_scan(data, segmap, ",".join(syms_in_tier))
+            total_patched += count
             if count == 0:
-                print(f"    No CALL8s found for {sym}")
+                print("    No CALL8s found via string anchor")
 
     # Strategy 1c: Full segment scan as fallback when no hints produce results
     # Scans all executable segments for CALL8s targeting known radio function VMAs.

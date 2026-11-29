@@ -1,13 +1,11 @@
-From: Arena Agent <arena-agent@e2b.local>
-Date: Mon, 23 Nov 2026 00:00:00 +0000
-Subject: [PATCH] Remove redundant extern declaration in esp32c3 machine init
+From dc8c537c10c03775a6badc704daed1f44236bcb3 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 08:45:40 +0000
+Subject: [PATCH 6/7] QEMU: Remove redundant extern in esp32c3 machine init
 
-Remove the redundant `extern void machine_class_allow_dynamic_sysbus_dev(...)`
-declaration in hw/riscv/esp32c3.c that duplicates the declaration in
-include/hw/boards.h. This was causing a "-Werror=redundant-decls" build
-failure when building the riscv32-softmmu target.
-
-This is a pure build fix; it does not change device behavior.
+Remove redundant extern declaration of machine_class_allow_dynamic_sysbus_dev
+in hw/riscv/esp32c3.c that caused -Werror=redundant-decls when building
+riscv32-softmmu. Pure build fix; no device behavior change.
 ---
  hw/riscv/esp32c3.c | 1 -
  1 file changed, 1 deletion(-)
@@ -24,3 +22,6 @@ index 17cd12be92..82e35b90a5 100644
      machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
      mc->desc = "Espressif ESP32-C3 machine";
      mc->default_cpu_type = TYPE_ESP_RISCV_CPU;
+-- 
+2.39.5
+

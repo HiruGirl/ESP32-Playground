@@ -1,17 +1,10 @@
-From bb5accc213697cd513e2f7222a2ab33c50621db9 Mon Sep 17 00:00:00 2001
-From: Arena Agent <arena-agent@e2b.local>
-Date: Fri, 27 Nov 2026 10:20:41 +0000
-Subject: [PATCH 3/4] Add CPU0 per-CPU reset to match CPU1 handling
+From 358cc89271e5ca7c08db7d99cae1a5d20bcb8126 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 08:45:33 +0000
+Subject: [PATCH 3/7] QEMU: Add CPU0 per-CPU reset to match CPU1 handling
 
-Extend the per-CPU reset approach to CPU0 (Pro CPU). Previously CPU0 reset
-used qemu_system_reset_request which reset the entire system. Now both CPUs
-are handled per-CPU via the GPIO path in esp32_cpu_reset:
-
-- On assert: reset CPU, set PC to ROM reset vector, apply stall state
-- On deassert: release CPU from stall when RTC CNTL allows
-
-This ensures full-system resets (watchdog, esp_restart) still reset both
-CPUs, and CPU0 starts from XCHAL_RESET_VECTOR_PADDR (0x40000400) like CPU1.
+Handle CPU0 per-CPU reset via the same GPIO path as CPU1, instead of
+qemu_system_reset_request which reset the entire system.
 ---
  hw/xtensa/esp32.c | 32 +++++++++++++++++++++++++++-----
  1 file changed, 27 insertions(+), 5 deletions(-)

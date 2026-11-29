@@ -1,22 +1,11 @@
-From 67f44c6e775790cc1bfe7fb02cd3f7ec3cadec6b Mon Sep 17 00:00:00 2001
-From: Arena Agent <arena-agent@e2b.local>
-Date: Fri, 27 Nov 2026 10:55:44 +0000
-Subject: [PATCH 4/4] Reset CPU1 per-CPU during full-system reset
- (esp32_soc_reset)
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
+From b1e1970d78efcf0dedab5557900562371eb9e4cb Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 08:45:35 +0000
+Subject: [PATCH 4/7] QEMU: Reset CPU1 per-CPU during full-system reset
 
-When esp32_soc_reset is called with ESP32_SOC_RESET_ALL (esp_restart,
-watchdog), CPU0 was reset directly but CPU1 was only delegated to a
-comment claiming 'APP CPU reset handled in esp32_cpu_reset via the GPIO
-path' — which is never triggered during system reset. CPU1 kept running
-stale code after reset.
-
-Now CPU1 is reset via the same per-CPU path: PC set to
-XCHAL_RESET_VECTOR_PADDR (0x40000400), stall state re-applied from DPORT,
-so both CPUs restart cleanly from the ROM reset vector after any
-full-system reset.
+esp32_soc_reset now resets CPU1 via the same per-CPU path (PC = ROM reset
+vector, DPORT stall state). Previously CPU1 was only delegated to a comment
+claiming GPIO-path handling which never fires during system reset.
 ---
  hw/xtensa/esp32.c | 19 ++++++++++++++++++-
  1 file changed, 18 insertions(+), 1 deletion(-)

@@ -1,16 +1,12 @@
-From: Arena Agent <arena-agent@e2b.local>
-Date: Mon, 23 Nov 2026 00:00:00 +0000
-Subject: [PATCH] Guard ESP32-S3 crypto devices against missing libgcrypt
+From 8528a68262d88226f2a05bf899c8531776ba77d6 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 08:45:38 +0000
+Subject: [PATCH 5/7] QEMU: Guard ESP32-S3 crypto devices against missing
+ libgcrypt
 
-ESP32-S3 crypto devices (AES, RSA, HMAC, DS, XTS-AES) chain to parent types
-that depend on libgcrypt (esp_aes.c includes <gcrypt.h>). When libgcrypt is
-unavailable, those types are never registered and QEMU aborts with
-"unknown type 'misc.esp32s3.aes'". All crypto device initialization in
-hw/xtensa/esp32s3.c is now guarded with object_class_by_name() checks,
-matching the existing RSA guard pattern in esp32.c.
-
-This does not change device behavior when libgcrypt is present; it only
-prevents a hard abort when libgcrypt is missing.
+Guard ESP32-S3 crypto devices (AES/RSA/HMAC/DS/XTS-AES) with
+object_class_by_name() checks so QEMU boots without libgcrypt.
+Does not change device behavior when libgcrypt is present.
 ---
  hw/xtensa/esp32s3.c | 29 +++++++++++++++++++----------
  1 file changed, 19 insertions(+), 10 deletions(-)
@@ -92,3 +88,6 @@ index 780fee4c1d..32e569af3f 100644
      machine_class_allow_dynamic_sysbus_dev(mc, "espplay.bridge");
      mc->desc = "Espressif ESP32S3 machine";
      mc->init = esp32s3_machine_init;
+-- 
+2.39.5
+

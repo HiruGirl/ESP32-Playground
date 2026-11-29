@@ -1,0 +1,27 @@
+From 05fbbe4491fb50e389cf3d28c96aa46504caef20 Mon Sep 17 00:00:00 2001
+From: Arena Agent <agent@arena.ai>
+Date: Sun, 29 Nov 2026 08:45:42 +0000
+Subject: [PATCH 7/7] QEMU: Fix ESP32 TIMG watchdog disabled by default
+
+Change wdt_disable property default from true to false so the watchdog
+timer actually runs when the guest firmware enables it.
+---
+ hw/timer/esp32_timg.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
+index ad8c0d163d..f0f0d6499b 100644
+--- a/hw/timer/esp32_timg.c
++++ b/hw/timer/esp32_timg.c
+@@ -635,7 +635,7 @@ static void esp32_timg_init(Object *obj)
+ }
+ 
+ static Property esp32_timg_properties[] = {
+-    DEFINE_PROP_BOOL("wdt_disable", Esp32TimgState, wdt_disable, true),
++    DEFINE_PROP_BOOL("wdt_disable", Esp32TimgState, wdt_disable, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+-- 
+2.39.5
+

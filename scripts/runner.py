@@ -240,27 +240,43 @@ def run_sim(qemu_bin: str, sim_script: str, root: str, name: str,
 
 
 def run_marauder_direct(qemu_bin: str, root: str, timeout_s: int) -> str:
-    """Run Marauder via run-marauder.sh with radio shim applied first."""
-    shim_script = os.path.join(root, "scripts", "radio-shim.py")
+    """Run Marauder via run-marauder.sh (Item 6 path b: skip BLE app-specific block).
+
+    Path (b): do NOT patch the BLE controller block — it is app-specific and
+    skipped. Peripherals stay real; wifi/bt reported as skipped (app-specific
+    patch). The shim is intentionally not invoked so no wrong-target CALL8
+    sites are patched.
+    """
     run_script = os.path.join(root, "work", "run-marauder.sh")
     orig_bin = os.path.join(root, "work", "firmware", "marauder-4mb.bin")
-    shimmed_bin = os.path.join(root, "results", "marauder-shmied.bin")
+    # Path (b): skip BLE app-specific block -> run the original firmware.
+    shimmed_bin = orig_bin
 
-    # Step 1: Apply radio shim with exact VMA hints
-    shim_cmd = ["python3", shim_script, orig_bin, "ble",
-                "--vma-hint", "esp_bt_controller_init=0x4011bb38",
-                "--vma-hint", "esp_bt_controller_enable=0x40169648",
-                "--out", shimmed_bin]
-    print(f"  [Marauder] Applying radio shim: {' '.join(shim_cmd)}")
-    try:
-        subprocess.run(shim_cmd, cwd=root, capture_output=True,
-                       text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        print(f"  [Marauder] Shim timed out; using unpatched firmware")
+    print("  [Marauder] Item 6 path (b): skipping BLE app-specific block")
+    print("  Fidelity: peripherals=real; wifi/bt=skipped (app-specific patch)")
 
-    if not os.path.isfile(shimmed_bin):
-        shimmed_bin = orig_bin
-        print(f"  [Marauder] Shim output missing; using unpatched firmware")
+    # Effective QEMU flags (mirrors work/run-marauder.sh, matching
+    # boards/cyd-2432S028.json: sd.bus=3 -> VSPI/bus=3 -> sd-spi-hspi=off).
+    print("  Effective QEMU flags:")
+    print("    -machine esp32,sd-spi=on,sd-spi-hspi=off")
+    print("    -display none")
+    print("    -serial file:/tmp/marauder-uart.log")
+    print(f"    -drive file={orig_bin},if=mtd,format=raw")
+    print(f"    -drive file=work/marauder-fat.img,if=sd,format=raw")
+    print(f"    -drive file=work/efuse-zeros.bin,if=none,format=raw,id=efuse")
+    print("    -global driver=nvram.esp32.efuse,property=drive,value=efuse")
+    print(f"    -icount {5}")
+
+    # State the image_info file (app image lives at flash offset 0x10000).
+    img_info_path = os.path.join(root, "results", "marauder-image-info.txt")
+    if not os.path.isfile(img_info_path):
+        app_img = os.path.join(root, "results", "marauder-app.bin")
+        with open(orig_bin, "rb") as fin:
+            fin.seek(0x10000)
+            app_data = fin.read()
+        with open(app_img, "wb") as fout:
+            fout.write(app_data)
+    print(f"  image_info file: {img_info_path}")
 
     # Step 2: Run QEMU with shimmed firmware
     cmd = ["bash", run_script, shimmed_bin,
@@ -389,24 +405,14 @@ def main() -> int:
         if not passed:
             overall_fail = True
 
-    # Marauder unpatched (--radio none)
-    print(f"\n=== Running Marauder (--radio {args.radio}) ===")
+    # Marauder (Item 6 path b: skip BLE app-specific block — no radio shim)
+    print(f"\n=== Running Marauder (path b: BLE app-specific skipped) ===")
     uart_log = run_marauder_direct(qemu_bin, root, maraduer_timeout)
     passed, msg = check_marauder(uart_log, None)
-    results.append((f"marauder-{args.radio}", passed, msg))
+    results.append(("marauder-pathb", passed, msg))
     print(msg)
     if not passed:
         overall_fail = True
-
-    # Marauder shimmed (--radio ble) if radio != none
-    if args.radio != "none":
-        print(f"\n=== Running Marauder (--radio ble) ===")
-        uart_log = run_marauder_direct(qemu_bin, root, maraduer_timeout)
-        passed, msg = check_marauder(uart_log, None)
-        results.append(("marauder-ble", passed, msg))
-        print(msg)
-        if not passed:
-            overall_fail = True
 
     # Summary
     print("\n=== Summary ===")

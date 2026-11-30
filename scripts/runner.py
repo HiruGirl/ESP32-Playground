@@ -240,32 +240,48 @@ def run_sim(qemu_bin: str, sim_script: str, root: str, name: str,
 
 
 def run_marauder_direct(qemu_bin: str, root: str, timeout_s: int) -> str:
-    """Run Marauder via run-marauder.sh (Item 6 path b: skip BLE app-specific block).
+    """Run Marauder (Item 6 path b / R5: BLE app-specific block not patched).
 
-    Path (b): do NOT patch the BLE controller block — it is app-specific and
-    skipped. Peripherals stay real; wifi/bt reported as skipped (app-specific
-    patch). The shim is intentionally not invoked so no wrong-target CALL8
-    sites are patched.
+    Path (b): the BLE controller block is app-specific. For this firmware the
+    block cannot be located (string-anchor discovery found the wrong target
+    0x4015fce4 instead of esp_bt_controller_init @ 0x40169648, and the vma-hint
+    path was rejected to avoid wrong-target CALL8 patches), so no stubs are
+    applied and the original firmware runs unchanged.
+
+    R5a honesty: because nothing is skipped, the unpatched run reports
+    "wifi/bt: real firmware, controller init unsupported" — not "skipped".
+    R5c: the real argv (not a template) is printed and executed.
     """
-    run_script = os.path.join(root, "work", "run-marauder.sh")
     orig_bin = os.path.join(root, "work", "firmware", "marauder-4mb.bin")
-    # Path (b): skip BLE app-specific block -> run the original firmware.
+    sd_img = os.path.join(root, "work", "marauder-fat.img")
+    efuse = os.path.join(root, "work", "efuse-zeros.bin")
+    uart_log = "/tmp/marauder-uart.log"
+
+    # Path (b): skip BLE app-specific block -> run original firmware unpatched.
     shimmed_bin = orig_bin
 
-    print("  [Marauder] Item 6 path (b): skipping BLE app-specific block")
-    print("  Fidelity: peripherals=real; wifi/bt=skipped (app-specific patch)")
+    print("  [Marauder] Item 6 path (b) / R5: BLE app-specific block")
+    print("  BLE block not locatable in this firmware (string-anchor found wrong")
+    print("  target 0x4015fce4, not esp_bt_controller_init 0x40169648); no stubs")
+    print("  applied, no wrong-target CALL8 patches.")
+    print("  R5a fidelity: peripherals=real; wifi/bt=real firmware, controller init")
+    print("  unsupported (nothing skipped/patched).")
 
-    # Effective QEMU flags (mirrors work/run-marauder.sh, matching
-    # boards/cyd-2432S028.json: sd.bus=3 -> VSPI/bus=3 -> sd-spi-hspi=off).
-    print("  Effective QEMU flags:")
-    print("    -machine esp32,sd-spi=on,sd-spi-hspi=off")
-    print("    -display none")
-    print("    -serial file:/tmp/marauder-uart.log")
-    print(f"    -drive file={orig_bin},if=mtd,format=raw")
-    print(f"    -drive file=work/marauder-fat.img,if=sd,format=raw")
-    print(f"    -drive file=work/efuse-zeros.bin,if=none,format=raw,id=efuse")
-    print("    -global driver=nvram.esp32.efuse,property=drive,value=efuse")
-    print(f"    -icount {5}")
+    # Real argv (R5c) — matches boards/cyd-2432S028.json: sd.bus=3 ->
+    # VSPI/bus=3 -> sd-spi-hspi=off; efuse global is nvram.esp32.efuse.
+    argv = [
+        qemu_bin,
+        "-machine", "esp32,sd-spi=on,sd-spi-hspi=off",
+        "-display", "none",
+        "-serial", f"file:{uart_log}",
+        "-drive", f"file={orig_bin},if=mtd,format=raw",
+        "-drive", f"file={sd_img},if=sd,format=raw",
+        "-drive", f"file={efuse},if=none,format=raw,id=efuse",
+        "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse",
+        "-icount", "5",
+    ]
+    print("  Real QEMU argv:")
+    print("    " + " ".join(argv))
 
     # State the image_info file (app image lives at flash offset 0x10000).
     img_info_path = os.path.join(root, "results", "marauder-image-info.txt")
@@ -278,12 +294,9 @@ def run_marauder_direct(qemu_bin: str, root: str, timeout_s: int) -> str:
             fout.write(app_data)
     print(f"  image_info file: {img_info_path}")
 
-    # Step 2: Run QEMU with shimmed firmware
-    cmd = ["bash", run_script, shimmed_bin,
-           "work/marauder-fat.img", "5", str(timeout_s)]
     try:
         result = subprocess.run(
-            cmd,
+            argv,
             cwd=root,
             capture_output=True,
             text=True,
@@ -293,18 +306,18 @@ def run_marauder_direct(qemu_bin: str, root: str, timeout_s: int) -> str:
         pass  # QEMU was killed by timeout — expected for long-running Marauder
 
     # Read the UART log
-    uart_log_path = Path("/tmp/marauder-uart.log")
+    uart_log_path = Path(uart_log)
     if uart_log_path.is_file():
-        uart_log = uart_log_path.read_text(errors="replace")
+        uart_log_text = uart_log_path.read_text(errors="replace")
     else:
-        uart_log = ""
+        uart_log_text = ""
 
     # Save to results/
     out_path = Path(f"results/marauder-uart.log")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(uart_log)
+    out_path.write_text(uart_log_text)
 
-    return uart_log
+    return uart_log_text
 
 
 def run_broken_input(name: str, qemu_bin: str, sim_script: str, root: str,

@@ -1,0 +1,48 @@
+R1 — Healthy examples must not reboot (fixed model, QEMU from scripts/build-qemu.sh)
+
+R1a. Fixed binary: work/qemu-build/xtensa/qemu-system-xtensa
+     -rwxr-xr-x 1 user user 47159232 ... qemu-system-xtensa
+     sha256: a2e27c3556d47a7e9331202b550061c6e192f5075c3d475df0a105524b2d6343
+     (identical to /tmp/qemu-wdtfix; built out-of-tree by scripts/build-qemu.sh
+      from work/espressif-qemu, includes WDT fix commit 02b72491b2 / patch 0013)
+
+R1b. Blink raw UART (first lines), cyd-2432S028, icount=5, 60 s:
+     rst:0x1 (POWERON_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)
+     ...
+     I (775) cpu_start: Starting scheduler on PRO CPU.
+     I (0)  cpu_start: Starting scheduler on APP CPU.
+     Grep patterns:
+       PRO CPU: "Starting scheduler on PRO CPU"
+       APP CPU: "Starting scheduler on APP CPU"
+
+R1c. 60 s matrix, icount=5, no gdb, flags:
+     -machine esp32,sd-spi=on,sd-spi-hspi=off (sd.bus=3 -> VSPI/bus=3)
+     -serial file -drive firmware,if=mtd -icount 5
+     Counts per rst: code + scheduler starts:
+
+     EXAMPLE          rst:0x1  rst:0x3  rst:0x7  rst:0xc  PROsched  APPsched
+     blink                1        0        0        0         1         1
+     sd_spi_test          1        0        0        0         1         1
+     touch_spi_test       1        0        0        0         1         1
+     tft_ili9341          1        0        0        0         1         1
+     tft_dma_test         1        0        0        0         1         1
+     arduino_blink        1        0        0        0         1         1
+     wifi_scan            1        0        0        0         1         1
+     ble_notify           1        3        0        0         4         4
+     Marauder             1        0        0        0         0         0
+
+     Result: ZERO rst:0x7 on all 9 examples. ble_notify shows rst:0x3 x3
+     (guest task_wdt / restart, not WDT rst:0x7) and 4/4 scheduler starts
+     (multiple boot cycles). Marauder: single rst:0x1, no scheduler start
+     text (Maurader boot path differs), zero rst:0x7.
+
+R1d. blink has 0 rst:0x3 -> no rst:0x3 lines to analyze (vacuous).
+
+R1e. Root cause already fixed in the model (commit 02b72491b2, patch 0013):
+     wdt_arm conditional changed from
+       !(ws->en || (ws->flashboot_en && ws->parent->flash_boot_mode))
+     to
+       !ws->en
+     so the WDT only arms when firmware sets WDTCONFIG0.EN. Healthy blink =
+     exactly one rst:0x1 in 60 s. Every other reset is a bug, not a
+     "scheduler loop".

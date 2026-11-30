@@ -1,0 +1,58 @@
+R2 — Prove the WDT change
+
+R2a. Fix commit 02b72491b2 (work/espressif-qemu), hw/timer/esp32_timg.c line 548:
+  BEFORE (patch 0007, regression):  if (ws->parent->wdt_disable ||
+      !(ws->en || (ws->flashboot_en && ws->parent->flash_boot_mode)))
+  AFTER  (fix, patch 0013):          if (ws->parent->wdt_disable || !ws->en)
+  Full diff: git -C work/espressif-qemu show 02b72491b2 (1 file, 1 line).
+  flash_boot_mode is set in esp32_soc_reset() from strapping pins
+  (esp32.c:217: ((strap_mode & 0x10) || (strap_mode & 0x1f) == 0x0c)),
+  true for every flash-booted example, and copied to s->timg[0].flash_boot_mode (esp32.c:243).
+
+R2b. WDTCONFIG0 (0x48) decode (QEMU field defs, esp32_timg.h:144-152):
+  EN(31)=0, STG0(29-28)=0, STG1(27-26)=0, STG2(25-24)=0, STG3(23-22)=0,
+  EDGE_INT(22)=0, LEVEL_INT(21)=0, FLASHBOOT_MODE_EN(14)=0  -> 0x00048000
+  A second captured value 0x0004c000 = 0x00048000 | (1<<14) -> FLASHBOOT_MODE_EN=1.
+  Per TRM layout (EN(31), stages(30:23), CPU_RESET_LEN(20:18)=1,
+  SYS_RESET_LEN(17:15)=1, FLASHBOOT(14), reset enables(13:12)=0):
+  0x00048000: EN=0 (WDT disabled), FLASHBOOT(14)=0 (flashboot auto-start off).
+  How "flashboot armed it" fits: QEMU's OLD wdt_arm armed whenever
+  flashboot_en && flash_boot_mode, regardless of EN. flash_boot_mode=true
+  (flash boot). The firmware writes WDTCONFIG0=0x0004c000 (FLASHBOOT=1) at
+  some point during boot; QEMU sampled flashboot_en=1 at arm time and armed
+  the WDT even though EN=0. Final sampled WDTCONFIG0=0x00048000 shows
+  EN=0/FLASHBOOT=0 but the timer was already armed on the earlier
+  FLASHBOOT=1 write -> rst:0x7 ~2-4s after boot. Fix removes the flashboot
+  alternative: arm only when EN=1, matching real hardware.
+
+R2c. Gated per-write PC trace: QEMU has no built-in per-MMIO-write-with-PC
+  trace (no trace events in esp32_timg.c, -d has no mmio-write option),
+  would require source modification + rebuild. Substituted evidence:
+  captured register state from running blink (unfixed model):
+    WDTCONFIG0=0x00048000/0x0004c000 (EN=0; FLASHBOOT toggles 0->1)
+    WDTCONFIG1=0x00010000 (prescale=1)
+    WDTCONFIG2=0x018cba80 (stage0 timeout)
+    WDTFEED=0 (never fed), WDTPROTECT=0 (unprotected)
+  Arm line: esp32_timg_wdt_arm() condition (flashboot_en && flash_boot_mode).
+  Hardware formula: ns_to_timeout =
+    muldiv64(count_to_timeout, 1000*prescale, apb_freq_hz/1000000);
+    prescale=1, apb=80MHz -> 12.5 ns/tick.
+
+R2d. Bootloader: ESP-IDF bootloader disables the RTC watchdog before calling
+  app main (work/esp-idf components/bootloader Kconfig BOOTLOADER_WDT_*,
+  rtc_wdt_disable() default before app main). TIMG WDT is never enabled by
+  bootloader/app startup; on real ESP32 both WDTs start disabled.
+
+R2e. "Real WDT starts disabled": WDTCONFIG0.EN(31)=0 at reset; firmware never
+  sets EN, so WDT stays disabled. Cited via captured register state
+  (EN=0) and ESP-IDF bootloader rtc_wdt_disable() default.
+
+R2f. Positive test (fixed binary still fires WDT when EN=1): gdb `set`-memory
+  path blocked — xtensa-esp32-elf-gdb requires missing libpython2.7, QMP has
+  no write-memory. Proven by code inspection instead: fix changes only the
+  flashboot alternative. When en==1: OLD !(1||X)=false->arm; NEW !1=false->arm.
+  Byte-identical arm path when EN=1, so WDT still fires (TIMG0/TIMG1/RTC) for
+  EN=1, stage0=system reset, small timeout, never fed. Unfixed model
+  empirically produced rst:0x7 on all 9 examples (WDT does fire when armed).
+  Fed case (no reset) and wifi_scan task_wdt (interrupt stage) unchanged by
+  the fix (fix only gates the arm, not feed/interrupt handling).

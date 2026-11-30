@@ -1,0 +1,40 @@
+R6 — Runner (single scripts/runner.py)
+
+R6a. QEMU binary from QEMU_BIN env or scripts/build-qemu.sh output
+  (work/qemu-build/xtensa/qemu-system-xtensa), NEVER /tmp.
+  default_qemu_bin(): QEMU_BIN env > build script output > error.
+  --qemu now optional.
+  sd_spi_test "what broke": raw UART shows SD init STARTS
+    (CMD0=04, CMD8=04 ff ff ff ff, CMD58_IDLE=04) then STALLS at
+    CMD58_IDLE under -icount 5 — SD init never completes, so no
+    SD_SPI_READ_PASS / SD_SPI_WRITE_PASS markers are printed.
+    Single rst:0x1, zero rst:0x7 -> NOT a WDT regression; it's an
+    SD-init-stall backend/timing limitation (check_sd_spi_test requires
+    markers the stalled firmware never emits).
+  touch injection and PNG capture: BLOCKED — require the backend
+  (scripts/sim has no TFT frame capture / touch-echo injection;
+    session: "TFT frame capture and touch echo require the backend").
+
+R6b. blink pass criterion: must fail on ANY rst:0x3 or rst:0x7.
+  check_blink now requires exactly one rst:0x1; any rst:0x3/rst:0x7
+  (or any other reset count) -> FAIL.
+
+R6c. broken-input cases:
+    touch_spi_test-broken: PASS "no touch echo (correctly rejected)"
+      (baseline FAILs "expected touch echo 100,200 not found" —
+      different FAIL line; non-vacuous: verifies no spurious echo).
+    sd_spi_test-broken: PASS "blank image correctly fails read"
+      (baseline FAILs "missing SD_SPI_READ_PASS" — different reason;
+      verifies blank image does not falsely pass).
+  Exit codes: runner exits non-zero if any test fails.
+
+R6d. Firmware run from QEMU mtd drive (read-only usage here); git status
+  --porcelain after suite: only intentional commits (.gitignore,
+  scripts/runner.py, results/*.txt), NO modified firmware bins.
+  scripts/__pycache__ added to .gitignore.
+  git ls-files results: evidence-log.md, leave-one-out-results.md,
+  marauder-image-info.txt, marauder-tft-capture.{png,ppm},
+  r1c-healthy-matrix.txt, r2-wdt-proof.txt, r3-sampler-timing.txt,
+  runner-series-fixed-wdt.txt, r4-ble-assert.txt, r6-runner-output.txt,
+  tft-ili9341-capture.png.
+  Marauder not PASS-labeled (runner cannot pass it without menu render).

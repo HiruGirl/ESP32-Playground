@@ -75,6 +75,12 @@ def check_blink(uart_log: str) -> tuple[bool, str]:
         if deviation > BLINK_TOLERANCE_PERCENT:
             return False, f"FAIL: blink: period {avg_period:.0f}ms deviates {deviation:.0f}% from {BLINK_EXPECTED_PERIOD_MS}ms"
 
+    # R6b: blink must fail on ANY guest reset other than a single power-on.
+    # rst:0x3 (sw reset) / rst:0x7 (WDT) are bugs, not pass.
+    rst_lines = re.findall(r"rst:0x[0-9a-f]+", uart_log)
+    if len(rst_lines) != 1 or rst_lines[0] != "rst:0x1":
+        return False, f"FAIL: blink: expected exactly one rst:0x1, got {rst_lines} (rst:0x3/rst:0x7 are bugs, not pass)"
+
     return True, "PASS: blink"
 
 
@@ -356,9 +362,20 @@ def run_broken_input(name: str, qemu_bin: str, sim_script: str, root: str,
     return False, f"FAIL: {name} broken: no broken test defined"
 
 
+def default_qemu_bin(root: Path) -> str:
+    """R6a: QEMU binary from QEMU_BIN env or the build script output, never /tmp."""
+    env_bin = os.environ.get("QEMU_BIN")
+    if env_bin:
+        return env_bin
+    build_bin = root / "work" / "qemu-build" / "xtensa" / "qemu-system-xtensa"
+    if build_bin.is_file():
+        return str(build_bin)
+    raise SystemExit("ERROR: no QEMU binary (set QEMU_BIN or build via scripts/build-qemu.sh)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Runner that can fail")
-    ap.add_argument("--qemu", required=True, help="Path to qemu-system-xtensa")
+    ap.add_argument("--qemu", default=None, help="Path to qemu-system-xtensa (default: QEMU_BIN or scripts/build-qemu.sh output)")
     ap.add_argument("--backend", required=True, help="Backend script (scripts/sim)")
     ap.add_argument("--timeout", type=int, default=60, help="Timeout per test in seconds")
     ap.add_argument("--radio", default="none", help="Radio shim tier for Marauder (none, ble)")
@@ -366,7 +383,7 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent.parent
     sim_script = str(root / args.backend)
-    qemu_bin = args.qemu
+    qemu_bin = args.qemu or default_qemu_bin(root)
 
     results: list[tuple[str, bool, str]] = []
     overall_fail = False

@@ -1,0 +1,37 @@
+
+=== Running blink ===
+PASS: blink
+
+=== Running sd_spi_test ===
+FAIL: sd_spi_test: missing 'SD_SPI_READ_PASS'
+
+=== Running touch_spi_test ===
+FAIL: touch_spi_test: expected touch echo 100,200 not found
+
+=== Running tft_ili9341 ===
+FAIL: tft_ili9341: PNG not found at results/tft_ili9341.png
+
+=== Broken Input Tests ===
+PASS: touch_spi_test broken: no touch echo (correctly rejected)
+PASS: sd_spi_test broken: blank image correctly fails read
+
+=== Running Marauder (path b: BLE app-specific skipped) ===
+  [Marauder] Item 6 path (b) / R5: BLE app-specific block
+  BLE block not locatable in this firmware (string-anchor found wrong
+  target 0x4015fce4, not esp_bt_controller_init 0x40169648); no stubs
+  applied, no wrong-target CALL8 patches.
+  R5a fidelity: peripherals=real; wifi/bt=real firmware, controller init
+  unsupported (nothing skipped/patched).
+  Real QEMU argv:
+    work/qemu-build/xtensa/qemu-system-xtensa -machine esp32,sd-spi=on,sd-spi-hspi=off -display none -serial file:/tmp/marauder-uart.log -drive file=/home/user/ESP32-Playground/work/firmware/marauder-4mb.bin,if=mtd,format=raw -drive file=/home/user/ESP32-Playground/work/marauder-fat.img,if=sd,format=raw -drive file=/home/user/ESP32-Playground/work/efuse-zeros.bin,if=none,format=raw,id=efuse -global driver=nvram.esp32.efuse,property=drive,value=efuse -icount 5
+  image_info file: /home/user/ESP32-Playground/results/marauder-image-info.txt
+FAIL: Marauder: no fault line found, no menu render
+
+=== Summary ===
+  blink: PASS — PASS: blink
+  sd_spi_test: FAIL — FAIL: sd_spi_test: missing 'SD_SPI_READ_PASS'
+  touch_spi_test: FAIL — FAIL: touch_spi_test: expected touch echo 100,200 not found
+  tft_ili9341: FAIL — FAIL: tft_ili9341: PNG not found at results/tft_ili9341.png
+  touch_spi_test-broken: PASS — PASS: touch_spi_test broken: no touch echo (correctly rejected)
+  sd_spi_test-broken: PASS — PASS: sd_spi_test broken: blank image correctly fails read
+  marauder-pathb: FAIL — FAIL: Marauder: no fault line found, no menu render

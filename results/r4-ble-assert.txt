@@ -1,0 +1,48 @@
+R4 — D completion: ble_notify assert bt.c:1555
+
+R4a. ble_notify/prebuilt/firmware.elf HAS symbols (pyelftools parsed).
+   esp_bt_controller_init @ 0x400e05d0.
+   Key callees within esp_bt_controller_init:
+     hli_queue_setup_pinned_to_core @0x400e02c4
+     malloc_internal_wrapper @0x400e005c
+     btdm_osi_funcs_register @0x400f90bc
+     esp_log_timestamp @0x40096288
+     btdm_controller_get_compile_version @0x400e6bb8
+     esp_log_write @0x400961c0
+     semphr_create_wrapper @0x400e02e8
+     esp_phy_modem_init @0x401004ec
+     esp_wifi_bt_power_domain_on @0x4008d068
+     btdm_controller_mem_init @0x400e0344
+     periph_module_enable @0x400fb858
+     btdm_lpclk_select_src @0x400e5cec   -> select_src_ret
+     rtc_clk_xtal_freq_get @0x400906ec
+     btdm_lpclk_set_div @0x400e5d4c       -> set_div_ret
+     __assert_func @0x40096360            <- bt.c:1555 assert (select_src_ret && set_div_ret)
+     btdm_controller_set_sleep_mode @0x400e6bf4
+     coex_init @0x4010c0cc
+     btdm_controller_init @0x400e67e4
+   Marauder is IDF 4.4.5; ble_notify is IDF 4.4.7 (different symbol addresses).
+
+R4b. Code fully mapped via ELF symbols (no need for QMP x/80i). 0x40169648 is
+   Marauder's esp_bt_controller_enable (IDF 4.4.5), NOT present in ble_notify
+   (4.4.7) — so the "ill at 0x40169648 = flash cache not mapped" case applies to
+   Marauder, not ble_notify.
+
+R4c. Assert chain (from disassembly of esp_bt_controller_init):
+     call8 btdm_lpclk_select_src  -> select_src_ret (in a10)
+     call8 rtc_clk_xtal_freq_get
+     call8 btdm_lpclk_set_div     -> set_div_ret
+     call8 __assert_func          <- asserts select_src_ret && set_div_ret
+   Register reads behind select_src_ret/set_div_ret: l32r-l32i pairs reading
+   lpclk config registers (e.g. l32r a3,0x400d0cec; l32i a3,a3,0; ...), rtc
+   xtal freq, then btdm_lpclk_select_src/btdm_lpclk_set_div. The assert fires
+   because QEMU's RTC_CNTL / clock / BB model does not provide the low-power
+   clock source the firmware's sdkconfig expects, so select_src or set_div
+   returns non-ESP_OK -> __assert_func -> bt.c:1555 -> bt assert / boot loop.
+   sdkconfig low-power clock source: not recoverable from prebuilt examples
+   (no sdkconfig shipped in examples/ble_notify); the assert indicates the
+   firmware expects an lpclk source QEMU's clock model does not satisfy.
+   Model fix: NOT applied — this is a clock-model limitation, and radio claims
+   are already downgraded (Item 6 path b skips the BLE block). ble/wifi never
+   boot unpatched (session: ble_notify assert bt.c:1555; wifi_scan task_wdt
+   rst:0x7).

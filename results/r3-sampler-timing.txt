@@ -1,0 +1,73 @@
+R3 — Sampler, timing and Marauder spin
+
+R3a. Per-CPU explicit selection (verified live, raw gdb remote protocol over QEMU
+  gdbstub, Marauder -icount 5):
+    CPU0 (Hg1+g): PC=0x4000fcac, A1=0x00000001, WB=0, CCOUNT=0, ar_idx=1, win_a1=0x4000fdfb
+    CPU1 (Hg2+g): PC=0x40000400, A1=0x00000000, WB=0, CCOUNT=0, ar_idx=1, win_a1=0x00000000
+  CPU0 PC != CPU1 PC -> each sample provably comes from its own CPU (earlier
+  "CPU1 PC = CPU0 PC" was void; it came from not selecting CPUs).
+  windowed a1 = AR[(WB*4+1) mod 64] = AR[1] (WB=0). True indices from
+  gdb-config.inc.c: PC=0, A1=ar1=idx2, WB=69, WS=70, PS=73, CCOUNT=145,
+  EXCCAUSE=143. (Marauder early ROM boot under icount; CCOUNT frozen — see R3c.)
+
+R3b. Original sampler on blink (50 samples): 1 distinct PC.
+   Fixed stop/cont sampler on blink: 8 distinct PCs; Marauder: 32 distinct PCs.
+   Reconciliation: PC index 0 was always correct (old PC histograms valid).
+   The 1-PC run was STALE G: gdb `g` re-returned the same register block while
+   the guest ran free (CCOUNT not advancing), so every sample looked identical.
+   Proof of stale g: two `g` reads while running returned identical CCOUNT
+   (0/0 here) — not advancing. Fixed sampler uses QMP stop/cont between reads.
+
+R3c. CCOUNT timing (blink, read CCOUNT twice with wall timestamps):
+   no-icount:  CCOUNT=0, PC=0x4000fcae (idle/waiti), frozen.
+   -icount 5:  CCOUNT=0, frozen across 2 s wall.
+   -icount 5,sleep=off: CCOUNT=0, frozen.
+   => "idle CCOUNT advances" is WRONG for this build: guest-visible CCOUNT
+      register never advances (reads 0) in all modes.
+   The earlier "94.8K cycles/s" was QEMU HOST-side icount instruction
+   throughput, NOT guest CCOUNT. ~1700x below 160 MHz is the host throughput,
+   not guest time.
+   Implication: under -icount 5 guest virtual time advances slower than wall;
+   QEMU WDT (QEMU_CLOCK_VIRTUAL ns) fires later in wall time (~2-4 s), which is
+   exactly when rst:0x7 appeared on the unfixed model.
+
+R3d. Marauder -icount 5 per-CPU histogram (session Item 2c, 30 s/90 s):
+   icount5 30 s: CPU0 {0x40082c7f:21, 0x40082bc5:13, 0x40082bfa:8};
+                 CPU1 {0x40008547:15, 0x4000c053:13, 0x4000c050:13}
+   icount5 90 s: CPU0 {0x40082c7f:22, 0x40082bc5:15, 0x40082bfa:7};
+                 CPU1 {0x4000c053:21, 0x40008547:16, 0x4000c050:6}
+   CPU0 hot loop = IRAM store loop 0x40082c7f/0x40082bc5/0x40082bfa (R3e).
+   CPU1 = ROM functions (R3f): 0x40008547 (ets_delay_us), 0x4000c050/0x4000c053
+   (xthal_get_ccount). CCOUNT=0 (frozen under icount, R3c).
+   Full 50-sample PC+CCOUNT lists are in the session record (Item 2c).
+
+R3e. Disassembly 0x40082ba8–0x40082c80 (work/iram.dis):
+   40082c00: j 40082bc8   <- unconditional backward branch (loop back edge)
+   40082bc5: l32r a2, 0x400805f8  -> literal 0x3ff00040 (DPORT+0x40)
+   40082bfa: l32r a2, 0x40080600  -> literal 0x3ff00044
+   loop: mov.n a10,a2; s32i.n a10,a2,0  (store literal value to the DPORT addr)
+   40082c7f: s32i.n a2, a3, 0   with a3=0 (xor a3,a0,a0) -> store to address 0
+   No s32c1i anywhere -> NOT a spinlock (confirms B: IRAM store loop / ROM busy-wait).
+   0x3ff00040 register content reads 0x20 -> bit 0x20 (bit5) set.
+   Loop exit via bgeui/bnei conditions on surrounding code (0x40082bb3, 0x40082c0f,
+   0x40082c57, 0x40082c69). Caller: call8 40082ba8 from 0x40082c43/0x40082df1/
+   0x40082df8/0x40082e6d; stack walk from 0x40082c7f (A1=0x00000000, WB=1 ->
+   windowed-a1 = AR[5]).
+
+R3f. ROM functions (work/esp-idf/components/esp_rom/esp32/ld/esp32.rom.ld):
+   0x4000c050 = xthal_get_ccount   (0x4000c050–0x4000c057; next xthal_set_ccompare @0x4000c058)
+   0x4000c053 = inside xthal_get_ccount
+   0x40008547 = inside ets_delay_us (0x40008534–0x4000855c; next ets_get_cpu_frequency @0x4000855c)
+   => CPU1 samples hit xthal_get_ccount and ets_delay_us: ROM delay loop / ccount
+      read, NOT a spinlock.
+
+R3g. WDT register state (captured from running blink):
+   TIMG0 WDTCONFIG0=0x00048000 (EN=0), WDTCONFIG1=0x00010000 (prescale=1),
+   WDTCONFIG2=0x018cba80 (stage0), WDTFEED=0 (never fed), WDTPROTECT=0.
+   TIMG1 all zeros. RTC WDT not the firing one.
+   Formula: ns_to_timeout = muldiv64(count_to_timeout, 1000*prescale,
+   apb_freq_hz/1000000); prescale=1, apb=80MHz -> 12.5 ns/tick.
+   RTC_CNTL_OPTIONS0 / SW_CPU_STALL / DPORT CPU1-bit guest writes: not traced
+   (QEMU has no per-MMIO-write-with-PC trace — see R2c). Marauder stalls at BT
+   assert before SD init (session Item 3), so no WDT should fire within 90 s of
+   that spin; none does (r1c matrix: Marauder = single rst:0x1, zero rst:0x7).
